@@ -1,0 +1,37 @@
+{
+  "identity": {
+    "name": {
+      "value": "Zayed",
+      "updated": "2026-12-06"
+    },
+    "city": {
+      "value": "Chennai",
+      "updated": "2026-12-06"
+    },
+    "university": {
+      "value": "SSN Chennai",
+      "updated": "2026-12-06"
+    }
+  },
+  "preferences": {},
+  "projects": {
+    "study_field": {
+      "value": "Computer Science",
+      "updated": "2026-12-06"
+    }
+  },
+  "relationships": {},
+  "wishes": {},
+  "notes": {
+    "current_semester": {
+      "value": "4th (not started)",
+      "updated": "2026-12-06"
+    }
+  },
+  "education": {
+    "college": {
+      "value": "SSN College of Engineering",
+      "updated": "2026-12-06"
+    }
+  }
+}

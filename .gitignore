@@ -1,0 +1,11 @@
+.venv/
+**/.venv/
+venv/
+__pycache__/
+*.pyc
+.env
+.env.*
+api_keys.json
+**/api_keys.json
+.vscode/
+*.log
