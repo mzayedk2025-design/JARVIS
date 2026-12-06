@@ -1,82 +1,85 @@
-# 🤖 MARK XXXIX-OR (39)
-### The Ultimate Cross-Platform Personal AI Assistant — By FatihMakes
+# 🤖 J.A.R.V.I.S. — Personal AI Assistant
 
-> 📺 **[Watch the full setup video on YouTube](https://youtu.be/ldvDNzwnM8k)**
+### Just A Rather Very Intelligent System
 
-A real-time voice AI that can hear, see, understand, and control your computer — on any OS. Supporting Windows, macOS, and Linux. Local execution. Zero subscriptions. Engineered for total autonomy.
+An evolving personal AI assistant inspired by Marvel's J.A.R.V.I.S., designed to bring intelligent conversation and real-world computer interaction together.
+
+The vision is to create an AI assistant that goes beyond answering questions — one that can understand instructions, interact with applications, manage tasks and operate a computer independently.
+
+## 🚀 Project Overview
+
+J.A.R.V.I.S. is a Python-based desktop AI assistant with a custom graphical interface, AI-powered conversation and computer automation capabilities.
+
+The project focuses on making human-computer interaction more natural. Instead of manually navigating applications and performing repetitive tasks, users can instruct J.A.R.V.I.S. to carry them out.
+
+The long-term goal is to develop a capable personal desktop assistant that can understand natural language, remember context and execute complex multi-step instructions.
+
+## ✨ Features
+
+### 🧠 AI Intelligence
+- AI-powered conversational interaction.
+- Natural language understanding.
+- Integration with Google Gemini and OpenRouter.
+- Context and memory capabilities.
+
+### 💻 Desktop Automation
+- Launching Windows applications.
+- Keyboard and mouse control.
+- Automated text input.
+- File and folder navigation.
+- Interaction with application interfaces.
+- Multi-step task execution.
+
+### 🖌️ Application Interaction
+- Ability to perform actions inside desktop applications.
+- Automated drawing in Microsoft Paint.
+- Executing instructions through mouse and keyboard operations.
+
+### 📊 System Monitoring
+- CPU usage monitoring.
+- RAM usage monitoring.
+- Network activity monitoring.
+- GPU and temperature monitoring support where available.
+
+### 🎨 User Interface
+- Custom futuristic J.A.R.V.I.S.-inspired interface.
+- Live system information.
+- Activity logging.
+- Interactive command input.
+- Voice and microphone controls.
+
+## 🛠️ Technologies Used
+
+- Python
+- PyQt6
+- Google Gemini API
+- OpenRouter API
+- PyAutoGUI
+- Pyperclip
+- PyGetWindow
+- SoundDevice
+- NumPy
+- Windows automation libraries
+
+## 🔮 Future Development
+
+J.A.R.V.I.S. is an ongoing personal project. Planned improvements include:
+
+- 🎙️ Fully local speech recognition.
+- 🗣️ Speaker identification and voice recognition.
+- 🔊 A more natural, cinematic J.A.R.V.I.S.-inspired voice.
+- 🖥️ Advanced control over Windows applications.
+- ✍️ Natural language-driven typing and editing across applications.
+- 🎨 More advanced visual interaction and drawing capabilities.
+- 🧠 Improved long-term memory and contextual awareness.
+- ⚡ More autonomous multi-step task execution.
+
+## 👨‍💻 Project Development
+
+This is a personal development project focused on exploring artificial intelligence, Python development, desktop automation and human-computer interaction.
+
+It builds upon the foundation of **MARK XXXIX-OR by FatihMakes**, with additional customizations, functionality and planned extensions.
 
 ---
 
-## ✨ Overview
-
-MARK XXXIX-OR represents the pinnacle of the Jarvis series, evolving into a more flexible and robust system. It bridges the gap between the operating system and human intent. Through natural dialogue, Mark 39 analyzes your screen, processes uploaded documents, and executes complex workflows with a brand-new, adaptive interface.
-
-It's not just an assistant — it's an extension of your digital life.
-
----
-
-## 🚀 Capabilities
-
-### Core Features
-| Feature | Description |
-|---|---|
-| 🎙️ Real-time Voice | Ultra-low latency conversation in any language |
-| 🖥️ System Control | Launch apps, manage files, execute terminal commands |
-| 🧩 Autonomous Tasks | High-level planning for complex, multi-step goals |
-| 👁️ Visual Awareness | Real-time screen processing and webcam vision |
-| 🧠 Persistent Memory | Deeply remembers your projects, preferences, and personal context |
-| ⌨️ Hybrid Input | Seamlessly switch between keyboard typing and voice commands |
-
----
-
-## 🆕 What's New in XXXIX-OR
-
-- 📂 **Advanced File Handling** — New support for direct file uploads. Drop PDFs, source code, or images into the assistant to have them analyzed, summarized, or edited instantly.
-- 🎨 **Adaptive & Flexible UI** — A complete overhaul of the interface. The new UI is fully resizable and responsive, featuring transparency controls and customizable layouts to fit your workspace perfectly.
-- 🐧🍎 **Refined Cross-Platform Stability** — Major fixes for macOS and Linux compatibility. Core system actions are now more consistent across all three major operating systems.
-- ⚡ **Optimized Core Engine** — Significant performance boost in tool-calling logic and response generation, resulting in a 40% faster interaction speed.
-- 🔀 **OpenRouter Integration** — Selected action modules (web search, memory, flight finder, desktop control, and more) now route their LLM calls through OpenRouter's free-tier models. This significantly increases the effective request limit without any additional cost, while Gemini Live continues to handle real-time voice and tool-calling.
-
----
-
-## ⚡ Quick Start
-
-```bash
-git clone https://github.com/FatihMakes/Mark-XXXIX-OR.git
-cd Mark-XXXIX-OR
-pip install -r requirements.txt
-playwright install
-python main.py
-```
-
-> ⚠️ **Installation Note:** To keep the repository lightweight, some OS-specific dependencies are not bundled in `requirements.txt`. If you run into a `ModuleNotFoundError`, simply install the missing package via `pip install <module_name>` for your specific system.
-
----
-
-## 📋 Requirements
-
-| Requirement | Details |
-|---|---|
-| **OS** | Windows 10/11, macOS, or Linux |
-| **Python** | 3.11 or 3.12 |
-| **Microphone** | Required for voice interaction |
-| **API Keys** | Free Gemini API key + Free OpenRouter API key |
-
----
-
-## ⚠️ License
-
-Personal and non-commercial use only.
-Licensed under **[Creative Commons BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/)**.
-
----
-
-## 👤 Connect with the Creator
-
-Engineered by a developer building a real-world JARVIS-style assistant.
-⭐ **Star the repository to support the journey to Mark 100.**
-
-| Platform | Link |
-|---|---|
-| YouTube | [@FatihMakes](https://www.youtube.com/@FatihMakes) |
-| Instagram | [@fatihmakes](https://www.instagram.com/fatihmakes) |
+*Building my own J.A.R.V.I.S., one capability at a time.* ⚡
