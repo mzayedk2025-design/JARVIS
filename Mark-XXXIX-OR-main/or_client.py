@@ -97,6 +97,8 @@ class OpenRouterClient:
         max_tokens: int = DEFAULT_MAX_TOKENS,
         temperature: float = DEFAULT_TEMPERATURE,
         response_format: Optional[dict] = None,
+        timeout: int = REQUEST_TIMEOUT,
+        max_retries: int = MAX_RETRIES_PER_MODEL,
     ) -> Optional[str]:
         payload: dict = {
             "model":       model,
@@ -111,27 +113,41 @@ class OpenRouterClient:
             logger.info(f"[OpenRouter] Skipping unavailable model: {model}")
             return None
 
-        for attempt in range(1, MAX_RETRIES_PER_MODEL + 1):
+        for attempt in range(1, max_retries + 1):
             try:
                 resp = requests.post(
                     API_URL,
                     headers=self._headers,
                     json=payload,
-                    timeout=REQUEST_TIMEOUT,
+                    timeout=timeout,
                 )
             except requests.exceptions.RequestException as e:
                 logger.warning(f"[OpenRouter] {model} → Request failed: {e}")
-                return None
+                if attempt == max_retries:
+                    return None
+                delay = min(RETRY_BASE_DELAY * (2 ** (attempt - 1)), MAX_RETRY_DELAY)
+                logger.warning(
+                    f"[OpenRouter] {model} → retrying after network error "
+                    f"(attempt {attempt}/{max_retries}) in {delay:g}s"
+                )
+                time.sleep(delay)
+                continue
 
-            if resp.status_code == 429:
-                if attempt == MAX_RETRIES_PER_MODEL:
-                    self._mark_rate_limited(model)
+            if resp.status_code == 429 or 500 <= resp.status_code <= 599:
+                status_code = resp.status_code
+                response_detail = (getattr(resp, "text", "") or "")[:300]
+                logger.warning(
+                    f"[OpenRouter] {model} → HTTP {status_code}"
+                    f"{': ' + response_detail if response_detail else ''}"
+                )
+                if attempt == max_retries:
+                    if status_code == 429:
+                        self._mark_rate_limited(model)
                     return None
                 delay = self._retry_delay(resp, attempt)
                 logger.warning(
-                    f"[OpenRouter] {model} → HTTP 429 "
-                    f"(attempt {attempt}/{MAX_RETRIES_PER_MODEL}); "
-                    f"retrying in {delay:g}s"
+                    f"[OpenRouter] {model} → retrying HTTP {status_code} "
+                    f"(attempt {attempt}/{max_retries}) in {delay:g}s"
                 )
                 time.sleep(delay)
                 continue
@@ -171,6 +187,8 @@ class OpenRouterClient:
         max_tokens: int = DEFAULT_MAX_TOKENS,
         temperature: float = DEFAULT_TEMPERATURE,
         response_format: Optional[dict] = None,
+        timeout: int = REQUEST_TIMEOUT,
+        max_retries: int = MAX_RETRIES_PER_MODEL,
     ) -> str:
         candidates: list[str] = []
         if model:
@@ -194,7 +212,13 @@ class OpenRouterClient:
                 continue
             logger.info(f"[OpenRouter] Trying: {candidate}")
             result = self._call(
-                candidate, messages, max_tokens, temperature, response_format
+                candidate,
+                messages,
+                max_tokens,
+                temperature,
+                response_format,
+                timeout,
+                max_retries,
             )
             if result:
                 return result
@@ -233,13 +257,21 @@ class OpenRouterClient:
         ),
         model: Optional[str] = None,
         max_tokens: int = DEFAULT_MAX_TOKENS,
+        timeout: int = REQUEST_TIMEOUT,
+        max_retries: int = MAX_RETRIES_PER_MODEL,
     ) -> dict:
         messages = [
             {"role": "system", "content": system},
             {"role": "user",   "content": prompt},
         ]
         raw = self._call_with_fallback(
-            TEXT_MODELS, messages, model, max_tokens, temperature=0.2
+            TEXT_MODELS,
+            messages,
+            model,
+            max_tokens,
+            temperature=0.2,
+            timeout=timeout,
+            max_retries=max_retries,
         )
 
         clean = raw.strip()

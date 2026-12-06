@@ -1,12 +1,16 @@
 #computer_control.py
 import io
+import copy
 import json
+import math
 import re
 import string
 import subprocess
 import sys
+import threading
 import time
 import random
+import traceback
 from pathlib import Path
 from actions.paths import get_desktop_path
 
@@ -499,39 +503,1295 @@ def _select_paint_pencil() -> str | None:
         return f"Could not select Paint's Pencil tool: {e}"
 
 
-def _draw_paint_robot() -> str:
-    import numpy as np
+_PAINT_COLORS = {
+    "black", "blue", "brown", "gray", "green", "orange", "purple", "red", "white", "yellow",
+}
+DRAWING_PLAN_MODEL = "gemini-3.8-flash"
+DRAWING_PLAN_TIMEOUT_MS = 45_000
+DRAWING_PLAN_MAX_ATTEMPTS = 3
+DRAWING_PLAN_RETRY_BASE_SECONDS = 1.0
+DRAWING_PLAN_RETRY_MAX_SECONDS = 4.0
+OPENROUTER_DRAWING_TIMEOUT_SECONDS = 20
+OPENROUTER_DRAWING_MAX_ATTEMPTS = 2
+_PAINT_DRAWING_LOCK = threading.Lock()
+_DRAWING_SESSION_LOCK = threading.Lock()
+_DRAWING_SESSION = None
 
+
+def is_drawing_modification(text: str, has_session: bool = False) -> bool:
+    if not isinstance(text, str) or not text.strip():
+        return False
+    if re.search(
+        r"\b(?:create|make)\s+(?:me\s+)?(?:a|an)\s+"
+        r"(?:drawing|picture|sketch|illustration)\b",
+        text,
+        re.IGNORECASE,
+    ):
+        return False
+    has_incremental_qualifier = re.search(
+        r"\b(?:more|additional|extra|further)\b",
+        text,
+        re.IGNORECASE,
+    )
+    if re.search(r"\b(?:draw|sketch|illustrate)\b", text, re.IGNORECASE):
+        if has_incremental_qualifier:
+            return True
+        if not has_session:
+            return False
+        if re.search(
+            r"\b(?:under|underneath|beside|next to|around|behind|above|below|"
+            r"on|onto|inside|outside|near|between)\b",
+            text,
+            re.IGNORECASE,
+        ):
+            return True
+        if not re.search(r"\b(?:a|an|the|another|new|different)\b", text, re.IGNORECASE):
+            return True
+        return False
+    return bool(re.search(
+        r"\b(?:add|include|insert|put|place|change|recolor|recolour|color|colour|"
+        r"make|enlarge|shrink|resize|move|remove|erase|undo|clear|extend|adjust|modify)\b",
+        text,
+        re.IGNORECASE,
+    ))
+
+
+def has_active_drawing_session() -> bool:
+    with _DRAWING_SESSION_LOCK:
+        return _DRAWING_SESSION is not None
+
+
+def _drawing_subject(description: str) -> str:
+    subject = re.sub(
+        r"^\s*(?:(?:can|could) you\s+)?(?:please\s+)?"
+        r"(?:draw|sketch|illustrate)\s+(?:me\s+)?",
+        "",
+        description,
+        flags=re.IGNORECASE,
+    )
+    subject = re.sub(r"\s+for me[?.!]*$", "", subject, flags=re.IGNORECASE)
+    subject = re.sub(r"\s+(?:in|on)\s+paint[.!]*$", "", subject, flags=re.IGNORECASE)
+    subject = re.sub(r"^(?:a|an|the)\s+", "", subject, flags=re.IGNORECASE)
+    return subject.strip(" .!?") or description.strip()
+
+
+def _get_drawing_session() -> dict | None:
+    with _DRAWING_SESSION_LOCK:
+        return copy.deepcopy(_DRAWING_SESSION)
+
+
+def _store_drawing_session(session: dict | None) -> None:
+    global _DRAWING_SESSION
+    with _DRAWING_SESSION_LOCK:
+        _DRAWING_SESSION = copy.deepcopy(session)
+
+
+class DrawingPlannerError(RuntimeError):
+    def __init__(self, stage: str, message: str):
+        super().__init__(message)
+        self.stage = stage
+
+
+def _planner_http_status(error: Exception) -> int | None:
+    response = getattr(error, "response", None)
+    status = getattr(response, "status_code", None)
+    if status is None:
+        status = getattr(error, "status_code", None)
+    if isinstance(status, int):
+        return status
+    match = re.search(r"\b(429|5\d\d)\b", str(error))
+    return int(match.group(1)) if match else None
+
+
+def _is_retryable_planner_error(error: Exception) -> bool:
+    status = _planner_http_status(error)
+    return status == 429 or (status is not None and 500 <= status <= 599)
+
+
+def _parse_drawing_plan_response(response, model: str) -> dict:
+    candidates = getattr(response, "candidates", None) or []
+    finish_reasons = [
+        getattr(candidate, "finish_reason", None)
+        for candidate in candidates
+    ]
+    print(
+        f"[PaintDrawing] {model} response received; "
+        f"candidates={len(candidates)}, finish_reasons={finish_reasons!r}."
+    )
+    try:
+        response_text = response.text
+    except Exception as e:
+        raise DrawingPlannerError(
+            "response processing",
+            f"{model} response text could not be read "
+            f"(finish_reasons={finish_reasons!r}): {type(e).__name__}: {e}"
+        ) from e
+    if not response_text:
+        raise DrawingPlannerError(
+            "response processing",
+            f"{model} returned no JSON text "
+            f"(finish_reasons={finish_reasons!r}, response={str(response)[:500]!r})."
+        )
+    print(
+        f"[PaintDrawing] Structured response text received ({len(response_text)} chars); "
+        "JSON parsing started."
+    )
+    try:
+        plan = json.loads(response_text)
+    except json.JSONDecodeError as e:
+        snippet = response_text[max(0, e.pos - 80):e.pos + 80]
+        raise DrawingPlannerError(
+            "JSON parsing",
+            f"{model} returned invalid JSON at line {e.lineno}, "
+            f"column {e.colno}: {e.msg}; around {snippet!r}"
+        ) from e
+    print(f"[PaintDrawing] {model} response JSON parsed successfully.")
+    return plan
+
+
+def _generate_openrouter_drawing_plan(prompt: str) -> dict:
+    from or_client import FREE_ROUTER, client
+
+    print(
+        f"[PaintDrawing] Trying OpenRouter model {FREE_ROUTER} "
+        f"(timeout={OPENROUTER_DRAWING_TIMEOUT_SECONDS}s, "
+        f"attempts={OPENROUTER_DRAWING_MAX_ATTEMPTS})."
+    )
+    plan = client.chat_json(
+        prompt,
+        system=(
+            "Return only a JSON object with an operations array. Each operation must have "
+            "type, points and color fields. Types: line, polyline, polygon, rectangle, "
+            "ellipse, curve. Coordinates are normalized from 0 to 1. Use supported Paint "
+            "colors only. Do not include markdown or explanations."
+        ),
+        model=FREE_ROUTER,
+        max_tokens=4096,
+        timeout=OPENROUTER_DRAWING_TIMEOUT_SECONDS,
+        max_retries=OPENROUTER_DRAWING_MAX_ATTEMPTS,
+    )
+    if not isinstance(plan, dict) or not isinstance(plan.get("operations"), list):
+        raise ValueError("OpenRouter returned a plan without an operations array.")
+    return plan
+
+
+_PAINT_COLOR_SWATCHES = {
+    "black": ("black",),
+    "blue": ("indigo", "blue-grey"),
+    "brown": ("brown",),
+    "gray": ("grey", "light grey"),
+    "green": ("green", "lime"),
+    "orange": ("orange",),
+    "purple": ("purple", "lavender"),
+    "red": ("red", "dark red"),
+    "white": ("white",),
+    "yellow": ("yellow", "light yellow", "gold"),
+}
+
+
+def _prepare_paint_canvas() -> tuple[tuple[int, int, int, int] | None, str | None]:
     if _get_os() != "windows":
-        return "The Paint robot drawing is currently supported on Windows only."
+        return None, "Paint drawing is supported on Windows only."
     _require_pyautogui()
 
     window = _paint_window()
     if not window:
         from actions.open_app import open_app
+
         launch_result = open_app({"app_name": "Paint"})
         if "window verified" not in launch_result.casefold() and "already running" not in launch_result.casefold():
-            return f"Could not start Paint: {launch_result}"
-        time.sleep(0.5)
-        window = _paint_window()
+            return None, f"Could not launch Paint: {launch_result}"
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            window = _paint_window()
+            if window:
+                break
+            time.sleep(0.25)
     if not window:
-        return "Paint launched, but its window could not be located."
+        return None, "Paint launched, but its window could not be located."
 
     try:
+        if getattr(window, "isMinimized", False):
+            window.restore()
         window.activate()
         window.maximize()
-    except Exception:
-        _maximize_window("Paint")
-    time.sleep(0.8)
+    except Exception as e:
+        return None, f"Could not bring Paint to the foreground: {e}"
 
-    canvas = _find_paint_canvas()
-    if not canvas:
-        return "Could not identify Paint's visible drawing canvas; no drawing was made."
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        if "paint" in _active_window_title().casefold():
+            break
+        try:
+            window.activate()
+        except Exception:
+            pass
+        time.sleep(0.25)
+    else:
+        return None, f"Could not focus Paint; active window is {_active_window_title()}."
+
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        canvas = _find_paint_canvas()
+        if canvas:
+            return canvas, None
+        time.sleep(0.35)
+    return None, "Could not identify Paint's visible drawing canvas after waiting for it to load."
+
+
+def _select_paint_color(color: str) -> str | None:
+    try:
+        from pywinauto import Desktop
+
+        paint = Desktop(backend="uia").window(title_re=".*Paint.*")
+        swatches = _PAINT_COLOR_SWATCHES.get(color)
+        if not swatches:
+            return f"Paint color is not supported: {color}."
+        palette = [
+            item
+            for item in paint.descendants()
+            if item.element_info.control_type == "ListItem"
+        ]
+        for swatch in swatches:
+            item = next(
+                (
+                    candidate for candidate in palette
+                    if re.sub(
+                        r"\s+",
+                        " ",
+                        (candidate.window_text() or candidate.element_info.name or "").casefold().strip(),
+                    ) == swatch
+                ),
+                None,
+            )
+            if item is None:
+                continue
+            item.click_input()
+            deadline = time.monotonic() + 1.5
+            while time.monotonic() < deadline:
+                for indicator in paint.descendants(control_type="RadioButton"):
+                    label = (indicator.window_text() or indicator.element_info.name or "").strip()
+                    match = re.match(r"colou?r 1:\s*(.+)", label, flags=re.IGNORECASE)
+                    if match and match.group(1).casefold() == swatch:
+                        return None
+                time.sleep(0.05)
+            return f"Paint did not confirm the requested {color} foreground color."
+        return f"Paint's {color} color swatch could not be located."
+    except Exception as e:
+        return f"Could not select Paint's {color} color: {e}"
+
+
+def _validate_drawing_plan(plan: object) -> list[dict]:
+    if not isinstance(plan, dict) or not isinstance(plan.get("operations"), list):
+        raise ValueError("The drawing plan must contain an operations array.")
+    operations = plan["operations"]
+    if not 1 <= len(operations) <= 40:
+        raise ValueError("The drawing plan must contain between 1 and 40 operations.")
+
+    valid_counts = {
+        "line": (2, 2),
+        "polyline": (2, 80),
+        "polygon": (3, 80),
+        "rectangle": (2, 2),
+        "ellipse": (2, 2),
+        "curve": (4, 4),
+    }
+    validated = []
+    point_count = 0
+    for index, operation in enumerate(operations):
+        if not isinstance(operation, dict):
+            raise ValueError(f"Drawing operation {index + 1} must be an object.")
+        kind = operation.get("type")
+        if not isinstance(kind, str) or kind not in valid_counts:
+            raise ValueError(f"Drawing operation {index + 1} has unsupported type {kind!r}.")
+        points = operation.get("points")
+        minimum, maximum = valid_counts[kind]
+        if not isinstance(points, list) or not minimum <= len(points) <= maximum:
+            raise ValueError(f"Drawing operation {index + 1} has an invalid points array.")
+
+        normalized_points = []
+        for point in points:
+            if not isinstance(point, (list, tuple)) or len(point) != 2:
+                raise ValueError(f"Drawing operation {index + 1} points must be [x, y] pairs.")
+            if any(isinstance(value, bool) for value in point):
+                raise ValueError(f"Drawing operation {index + 1} coordinates must be numbers.")
+            x, y = float(point[0]), float(point[1])
+            if not math.isfinite(x) or not math.isfinite(y) or not (0 <= x <= 1 and 0 <= y <= 1):
+                raise ValueError(f"Drawing operation {index + 1} has coordinates outside the canvas.")
+            normalized_points.append((x, y))
+        point_count += len(normalized_points)
+        if point_count > 500:
+            raise ValueError("The drawing plan contains too many points.")
+
+        color = operation.get("color", "black")
+        if not isinstance(color, str) or color.casefold() not in _PAINT_COLORS:
+            raise ValueError(f"Drawing operation {index + 1} has an unsupported Paint color.")
+        validated.append({
+            "type": kind,
+            "points": normalized_points,
+            "color": color.casefold(),
+        })
+    return validated
+
+
+def _generate_drawing_plan(description: str, drawing_session: dict | None = None) -> dict:
+    config = _load_config()
+    api_key = config.get("gemini_api_key")
+    openrouter_api_key = config.get("openrouter_api_key")
+    from google import genai
+    from google.genai import types
+
+    point_schema = types.Schema(
+        type=types.Type.ARRAY,
+        min_items=2,
+        max_items=2,
+        items=types.Schema(
+            type=types.Type.NUMBER,
+            minimum=0,
+            maximum=1,
+        ),
+    )
+    operation_schema = types.Schema(
+        type=types.Type.OBJECT,
+        required=["type", "points", "color"],
+        properties={
+            "type": types.Schema(
+                type=types.Type.STRING,
+                enum=["line", "polyline", "polygon", "rectangle", "ellipse", "curve"],
+            ),
+            "points": types.Schema(
+                type=types.Type.ARRAY,
+                min_items=2,
+                max_items=80,
+                items=point_schema,
+            ),
+            "color": types.Schema(
+                type=types.Type.STRING,
+                enum=sorted(_PAINT_COLORS),
+            ),
+        },
+    )
+    plan_schema = types.Schema(
+        type=types.Type.OBJECT,
+        required=["operations"],
+        properties={
+            "operations": types.Schema(
+                type=types.Type.ARRAY,
+                min_items=1,
+                max_items=40,
+                items=operation_schema,
+            ),
+        },
+    )
+
+    if drawing_session:
+        context = {
+            "application": drawing_session["application"],
+            "drawing_subject": drawing_session["subject"],
+            "canvas_dimensions": drawing_session["canvas_dimensions"],
+            "previously_completed_operations": drawing_session["operations"][-80:],
+            "previous_modifications": drawing_session.get("modifications", [])[-12:],
+        }
+        prompt = f"""Modify the existing Paint drawing according to this latest request:
+{description}
+
+This is an incremental edit, not a new drawing. Existing operations in the session context have
+already been drawn on the canvas. Return ONLY the new strokes required for this modification;
+do not redraw the complete object or repeat unchanged parts. For a requested color change, alter only the affected component, use recorded geometry, and erase
+that component's previous stroke with white before drawing its replacement. For size changes or
+removals, erase only the affected old strokes before drawing any replacement.
+
+Existing drawing session context:
+{json.dumps(context, ensure_ascii=False)}
+
+Coordinates are normalized floats from 0 to 1 relative to the existing canvas. Keep new geometry
+within 0.03 and 0.97 unless the requested edit requires an edge-aligned detail. Use lines,
+polylines, polygons, rectangles, ellipses, or cubic Bézier curves. Use only supported colors.
+Return no text, fills, explanations, or markdown."""
+    else:
+        prompt = f"""Create a polished, recognizable Paint line-art drawing for this request:
+{description}
+
+Coordinates are normalized floats from 0 to 1 relative to the canvas. Keep all geometry within
+0.03 and 0.97, centered with balanced margins. Use 8 to 24 meaningful operations that together
+show the main silhouette and recognizable details. Use rectangles and ellipses as two opposite
+corners, curves as four cubic Bézier points (start, control, control, end), and polygons as three
+or more vertices. Use only supported colors, prefer clear contrasting outlines, and do not include
+text, fills, explanations, or markdown."""
+    gemini_error = "not configured"
+    if api_key:
+        print(
+            f"[PaintDrawing] Initializing Gemini provider for {DRAWING_PLAN_MODEL} "
+            f"(up to {DRAWING_PLAN_MAX_ATTEMPTS} attempts)."
+        )
+        try:
+            client = genai.Client(
+                api_key=api_key,
+                http_options=types.HttpOptions(
+                    timeout=DRAWING_PLAN_TIMEOUT_MS,
+                    retry_options=types.HttpRetryOptions(attempts=1),
+                ),
+            )
+        except Exception as e:
+            gemini_error = f"client initialization: {type(e).__name__}: {e}"
+            print(f"[PaintDrawing] Gemini initialization failed: {gemini_error}")
+        else:
+            response = None
+            for attempt in range(1, DRAWING_PLAN_MAX_ATTEMPTS + 1):
+                print(
+                    f"[PaintDrawing] Requesting Gemini {DRAWING_PLAN_MODEL} "
+                    f"(attempt {attempt}/{DRAWING_PLAN_MAX_ATTEMPTS}, "
+                    f"timeout={DRAWING_PLAN_TIMEOUT_MS}ms)."
+                )
+                try:
+                    response = client.models.generate_content(
+                        model=DRAWING_PLAN_MODEL,
+                        contents=prompt,
+                        config=types.GenerateContentConfig(
+                            response_mime_type="application/json",
+                            response_schema=plan_schema,
+                            max_output_tokens=4096,
+                        ),
+                    )
+                    break
+                except Exception as e:
+                    status_code = _planner_http_status(e)
+                    api_response = getattr(e, "response", None)
+                    response_text = getattr(api_response, "text", None)
+                    response_detail = (
+                        f" HTTP {status_code}." if status_code is not None else ""
+                    )
+                    if response_text:
+                        response_detail += f" API response: {response_text[:500]}"
+                    gemini_error = (
+                        f"{type(e).__name__}: {e}{response_detail}"
+                    )
+                    retryable = _is_retryable_planner_error(e)
+                    print(
+                        f"[PaintDrawing] Gemini {DRAWING_PLAN_MODEL} attempt "
+                        f"{attempt}/{DRAWING_PLAN_MAX_ATTEMPTS} failed: {gemini_error}"
+                    )
+                    if not retryable or attempt == DRAWING_PLAN_MAX_ATTEMPTS:
+                        break
+                    delay = min(
+                        DRAWING_PLAN_RETRY_BASE_SECONDS * (2 ** (attempt - 1)),
+                        DRAWING_PLAN_RETRY_MAX_SECONDS,
+                    )
+                    print(
+                        f"[PaintDrawing] Temporary Gemini HTTP {status_code}; "
+                        f"retrying in {delay:g}s."
+                    )
+                    time.sleep(delay)
+
+            if response is not None:
+                try:
+                    plan = _parse_drawing_plan_response(response, DRAWING_PLAN_MODEL)
+                    if not isinstance(plan, dict):
+                        raise ValueError("Gemini returned a JSON value that is not an object.")
+                    plan["_planner_provider"] = f"Gemini {DRAWING_PLAN_MODEL}"
+                    return plan
+                except Exception as e:
+                    gemini_error = f"{type(e).__name__}: {e}"
+                    print(f"[PaintDrawing] Gemini response processing failed: {gemini_error}")
+    else:
+        print("[PaintDrawing] Gemini skipped: no Gemini API key is configured.")
+
+    openrouter_error = "not configured"
+    if openrouter_api_key:
+        try:
+            plan = _generate_openrouter_drawing_plan(prompt)
+            plan["_planner_provider"] = "OpenRouter openrouter/free"
+            print("[PaintDrawing] OpenRouter drawing plan received.")
+            return plan
+        except Exception as e:
+            openrouter_error = f"{type(e).__name__}: {e}"
+            print(f"[PaintDrawing] OpenRouter drawing plan failed: {openrouter_error}")
+            traceback.print_exc()
+    else:
+        print("[PaintDrawing] OpenRouter skipped: no OpenRouter API key is configured.")
+
+    raise DrawingPlannerError(
+        "AI drawing providers",
+        f"Gemini {DRAWING_PLAN_MODEL} failed ({gemini_error}); "
+        f"OpenRouter openrouter/free failed ({openrouter_error}).",
+    )
+
+
+def _fallback_modification_plan(
+    description: str,
+    drawing_session: dict,
+) -> tuple[str, dict] | None:
+    lowered = description.casefold()
+
+    def operation(kind: str, points: list[list[float]], color: str = "black") -> dict:
+        return {"type": kind, "points": points, "color": color}
+
+    color_match = re.search(
+        r"\b(?:to|into)\s+(black|blue|brown|gray|green|orange|purple|red|white|yellow)\b",
+        lowered,
+    )
+    if not color_match:
+        color_match = re.search(
+            r"\b(?:make|recolor|recolour)\s+(?:the\s+)?(?:.+?)\s+"
+            r"(black|blue|brown|gray|green|orange|purple|red|white|yellow)\b",
+            lowered,
+        )
+    if color_match and re.search(r"\b(?:change|recolor|recolour|make)\b", lowered):
+        desired_color = color_match.group(1)
+        target_match = re.search(
+            r"\b(?:change|recolor|recolour|make)\s+(?:the\s+)?(.+?)\s+"
+            r"(?:color|colour)\b|"
+            r"\bmake\s+(?:the\s+)?(.+?)\s+(?:black|blue|brown|gray|green|orange|"
+            r"purple|red|white|yellow)\b",
+            lowered,
+        )
+        target_text = next(
+            (group for group in (target_match.groups() if target_match else ()) if group),
+            "",
+        )
+        component = next(
+            (
+                word for word in (
+                    "window", "headlight", "wheel", "road", "tree", "cloud",
+                    "door", "body", "car", "house", "robot", "spaceship",
+                )
+                if word in target_text
+            ),
+            "",
+        )
+        all_operations = drawing_session.get("operations", [])
+        modifications = drawing_session.get("modifications", [])
+        modification_operation_count = sum(
+            max(0, int(modification.get("operation_count", 0)))
+            for modification in modifications
+        )
+        base_operation_count = max(0, len(all_operations) - modification_operation_count)
+        selected = []
+        if component and component not in {"car", "house", "robot", "spaceship", "body"}:
+            offset = base_operation_count
+            for modification in modifications:
+                count = max(0, int(modification.get("operation_count", 0)))
+                if component in str(modification.get("request", "")).casefold():
+                    selected = all_operations[offset:offset + count]
+                offset += count
+        candidates = selected or all_operations[:base_operation_count] or all_operations
+        candidates = [
+            item for item in candidates
+            if isinstance(item, dict) and item.get("color") != "white"
+        ]
+        if candidates:
+            if not selected:
+                def geometry_area(item: dict) -> float:
+                    points = item.get("points", [])
+                    if not points:
+                        return 0
+                    xs = [float(point[0]) for point in points]
+                    ys = [float(point[1]) for point in points]
+                    width = max(xs) - min(xs)
+                    height = max(ys) - min(ys)
+                    return width * height + (width + height) * 0.001
+
+                candidates = [max(candidates, key=geometry_area)]
+            changed = []
+            for item in candidates[:8]:
+                erase = copy.deepcopy(item)
+                erase["color"] = "white"
+                repaint = copy.deepcopy(item)
+                repaint["color"] = desired_color
+                changed.extend((erase, repaint))
+            return "color adjustment", {"operations": changed}
+
+    operations = []
+    if re.search(r"\bwindows?\b", lowered):
+        operations.extend([
+            operation("rectangle", [[0.38, 0.43], [0.48, 0.54]], "blue"),
+            operation("rectangle", [[0.52, 0.43], [0.62, 0.54]], "blue"),
+            operation("line", [[0.43, 0.43], [0.43, 0.54]]),
+            operation("line", [[0.57, 0.43], [0.57, 0.54]]),
+        ])
+    if re.search(r"\bheadlights?\b", lowered):
+        operations.extend([
+            operation("ellipse", [[0.16, 0.57], [0.22, 0.63]], "yellow"),
+            operation("ellipse", [[0.78, 0.57], [0.84, 0.63]], "yellow"),
+        ])
+    if re.search(r"\broad\b", lowered):
+        operations.extend([
+            operation("polygon", [[0.08, 0.79], [0.92, 0.79], [0.83, 0.96], [0.17, 0.96]], "gray"),
+            operation("line", [[0.47, 0.81], [0.45, 0.86]], "yellow"),
+            operation("line", [[0.53, 0.89], [0.51, 0.94]], "yellow"),
+        ])
+    if re.search(r"\btrees?\b", lowered):
+        for center_x in (0.18, 0.82):
+            operations.extend([
+                operation(
+                    "rectangle",
+                    [[center_x - 0.025, 0.60], [center_x + 0.025, 0.81]],
+                    "brown",
+                ),
+                operation(
+                    "ellipse",
+                    [[center_x - 0.11, 0.42], [center_x + 0.11, 0.65]],
+                    "green",
+                ),
+            ])
+    if re.search(r"\bclouds?\b", lowered):
+        operations.extend([
+            operation("ellipse", [[0.18, 0.16], [0.36, 0.26]], "blue"),
+            operation("ellipse", [[0.27, 0.12], [0.45, 0.25]], "blue"),
+            operation("ellipse", [[0.36, 0.16], [0.52, 0.26]], "blue"),
+        ])
+    if re.search(r"\bwheels?\b", lowered):
+        operations.extend([
+            operation("ellipse", [[0.22, 0.60], [0.38, 0.76]], "black"),
+            operation("ellipse", [[0.62, 0.60], [0.78, 0.76]], "black"),
+        ])
+    if re.search(r"\bsun\b", lowered):
+        operations.append(operation("ellipse", [[0.77, 0.12], [0.91, 0.26]], "yellow"))
+
+    if not operations:
+        return None
+    return "geometric modification", {"operations": operations}
+
+
+def _fallback_drawing_plan(
+    description: str,
+    drawing_session: dict | None = None,
+) -> tuple[str, dict] | None:
+    subject = description.casefold()
+
+    def operation(kind: str, points: list[list[float]], color: str = "black") -> dict:
+        return {"type": kind, "points": points, "color": color}
+
+    if drawing_session and is_drawing_modification(description, has_session=True):
+        return _fallback_modification_plan(description, drawing_session)
+
+    if re.search(r"\b(?:house|home|cottage)\b", subject):
+        name = "house"
+        operations = [
+            operation("rectangle", [[0.30, 0.43], [0.70, 0.78]]),
+            operation("polyline", [[0.23, 0.45], [0.50, 0.20], [0.77, 0.45]], "brown"),
+            operation("rectangle", [[0.45, 0.59], [0.55, 0.78]], "brown"),
+            operation("rectangle", [[0.34, 0.50], [0.43, 0.60]], "blue"),
+            operation("rectangle", [[0.57, 0.50], [0.66, 0.60]], "blue"),
+            operation("line", [[0.385, 0.50], [0.385, 0.60]], "black"),
+            operation("line", [[0.34, 0.55], [0.43, 0.55]], "black"),
+            operation("line", [[0.615, 0.50], [0.615, 0.60]], "black"),
+            operation("line", [[0.57, 0.55], [0.66, 0.55]], "black"),
+            operation("line", [[0.17, 0.79], [0.83, 0.79]], "green"),
+        ]
+    elif re.search(r"\b(?:car|automobile)\b", subject):
+        name = "car"
+        operations = [
+            operation(
+                "polyline",
+                [[0.15, 0.64], [0.20, 0.52], [0.38, 0.48], [0.48, 0.34],
+                 [0.67, 0.34], [0.78, 0.51], [0.86, 0.55], [0.88, 0.65],
+                 [0.15, 0.65], [0.15, 0.64]],
+                "red",
+            ),
+            operation("polyline", [[0.39, 0.47], [0.49, 0.37], [0.54, 0.37], [0.54, 0.48]], "blue"),
+            operation("polyline", [[0.57, 0.37], [0.66, 0.37], [0.75, 0.50], [0.57, 0.50]], "blue"),
+            operation("ellipse", [[0.25, 0.57], [0.43, 0.75]]),
+            operation("ellipse", [[0.63, 0.57], [0.81, 0.75]]),
+            operation("ellipse", [[0.30, 0.62], [0.38, 0.70]], "gray"),
+            operation("ellipse", [[0.68, 0.62], [0.76, 0.70]], "gray"),
+            operation("ellipse", [[0.17, 0.56], [0.22, 0.60]], "yellow"),
+            operation("ellipse", [[0.81, 0.56], [0.86, 0.60]], "yellow"),
+            operation("line", [[0.20, 0.67], [0.85, 0.67]], "black"),
+        ]
+    elif re.search(r"\b(?:robot|android)\b", subject):
+        name = "robot"
+        operations = [
+            operation("line", [[0.50, 0.14], [0.50, 0.22]], "blue"),
+            operation("ellipse", [[0.47, 0.10], [0.53, 0.16]], "red"),
+            operation("rectangle", [[0.35, 0.22], [0.65, 0.43]], "blue"),
+            operation("ellipse", [[0.40, 0.29], [0.47, 0.36]], "green"),
+            operation("ellipse", [[0.53, 0.29], [0.60, 0.36]], "green"),
+            operation("line", [[0.43, 0.39], [0.57, 0.39]], "red"),
+            operation("line", [[0.35, 0.29], [0.27, 0.25]], "black"),
+            operation("line", [[0.65, 0.29], [0.73, 0.25]], "black"),
+            operation("rectangle", [[0.32, 0.46], [0.68, 0.70]], "blue"),
+            operation("ellipse", [[0.44, 0.52], [0.56, 0.64]], "yellow"),
+            operation("polyline", [[0.32, 0.49], [0.22, 0.56], [0.22, 0.67], [0.17, 0.67]], "black"),
+            operation("polyline", [[0.68, 0.49], [0.78, 0.56], [0.78, 0.67], [0.83, 0.67]], "black"),
+            operation("line", [[0.42, 0.70], [0.40, 0.83]], "black"),
+            operation("line", [[0.58, 0.70], [0.60, 0.83]], "black"),
+            operation("line", [[0.34, 0.84], [0.45, 0.84]], "red"),
+            operation("line", [[0.55, 0.84], [0.66, 0.84]], "red"),
+        ]
+    elif re.search(r"\b(?:spaceship|spacecraft|rocket)\b", subject):
+        name = "spaceship"
+        operations = [
+            operation("polygon", [[0.50, 0.12], [0.63, 0.52], [0.57, 0.68], [0.43, 0.68], [0.37, 0.52]], "gray"),
+            operation("polygon", [[0.42, 0.52], [0.18, 0.72], [0.44, 0.68]], "red"),
+            operation("polygon", [[0.58, 0.52], [0.82, 0.72], [0.56, 0.68]], "red"),
+            operation("ellipse", [[0.45, 0.30], [0.55, 0.40]], "blue"),
+            operation("ellipse", [[0.46, 0.46], [0.54, 0.54]], "blue"),
+            operation("polyline", [[0.44, 0.68], [0.42, 0.78], [0.50, 0.72], [0.58, 0.78], [0.56, 0.68]], "orange"),
+            operation("polyline", [[0.47, 0.72], [0.48, 0.84]], "yellow"),
+            operation("polyline", [[0.53, 0.72], [0.52, 0.84]], "yellow"),
+        ]
+    elif re.search(r"\b(?:mountain|landscape|mountains)\b", subject):
+        name = "landscape"
+        operations = [
+            operation("ellipse", [[0.74, 0.10], [0.88, 0.24]], "yellow"),
+            operation("polygon", [[0.08, 0.72], [0.34, 0.31], [0.57, 0.72]], "blue"),
+            operation("polygon", [[0.39, 0.72], [0.67, 0.24], [0.94, 0.72]], "purple"),
+            operation("polyline", [[0.08, 0.73], [0.92, 0.73]], "green"),
+            operation("polyline", [[0.08, 0.84], [0.92, 0.84]], "blue"),
+            operation("polyline", [[0.08, 0.92], [0.92, 0.92]], "blue"),
+            operation("line", [[0.23, 0.72], [0.23, 0.91]], "brown"),
+            operation("ellipse", [[0.16, 0.60], [0.30, 0.74]], "green"),
+            operation("line", [[0.80, 0.72], [0.80, 0.90]], "brown"),
+            operation("ellipse", [[0.73, 0.60], [0.87, 0.74]], "green"),
+        ]
+    elif re.search(r"\b(?:tree|oak|pine)\b", subject):
+        name = "tree"
+        operations = [
+            operation("rectangle", [[0.45, 0.49], [0.55, 0.88]], "brown"),
+            operation("ellipse", [[0.25, 0.28], [0.75, 0.65]], "green"),
+            operation("ellipse", [[0.32, 0.15], [0.68, 0.50]], "green"),
+            operation("line", [[0.50, 0.61], [0.34, 0.45]], "brown"),
+            operation("line", [[0.50, 0.59], [0.66, 0.42]], "brown"),
+            operation("line", [[0.25, 0.88], [0.75, 0.88]], "green"),
+        ]
+    elif re.search(r"\b(?:face|portrait|person|human)\b", subject):
+        name = "face"
+        operations = [
+            operation("ellipse", [[0.32, 0.15], [0.68, 0.62]], "brown"),
+            operation("ellipse", [[0.40, 0.32], [0.46, 0.39]], "blue"),
+            operation("ellipse", [[0.54, 0.32], [0.60, 0.39]], "blue"),
+            operation("polyline", [[0.49, 0.38], [0.47, 0.47], [0.52, 0.47]], "brown"),
+            operation("curve", [[0.42, 0.52], [0.46, 0.57], [0.54, 0.57], [0.58, 0.52]], "red"),
+            operation("line", [[0.43, 0.62], [0.43, 0.70]], "brown"),
+            operation("line", [[0.57, 0.62], [0.57, 0.70]], "brown"),
+        ]
+    elif re.search(r"\b(?:flower|rose|tulip)\b", subject):
+        name = "flower"
+        operations = [
+            operation("line", [[0.50, 0.43], [0.50, 0.87]], "green"),
+            operation("ellipse", [[0.39, 0.17], [0.50, 0.34]], "red"),
+            operation("ellipse", [[0.50, 0.17], [0.61, 0.34]], "red"),
+            operation("ellipse", [[0.43, 0.10], [0.57, 0.27]], "red"),
+            operation("ellipse", [[0.45, 0.24], [0.55, 0.39]], "yellow"),
+            operation("polyline", [[0.50, 0.62], [0.34, 0.54], [0.40, 0.68], [0.50, 0.70]], "green"),
+            operation("polyline", [[0.50, 0.74], [0.67, 0.64], [0.61, 0.78], [0.50, 0.80]], "green"),
+        ]
+    elif re.search(r"\b(?:circle|ball|planet|sun)\b", subject):
+        name = "circle"
+        operations = [
+            operation("ellipse", [[0.30, 0.24], [0.70, 0.64]], "blue"),
+            operation("ellipse", [[0.38, 0.32], [0.62, 0.56]], "yellow"),
+        ]
+    elif re.search(r"\b(?:triangle|star|square|rectangle|polygon|shape)\b", subject):
+        name = "geometric shape"
+        if re.search(r"\bstar\b", subject):
+            points = [[0.50, 0.12], [0.59, 0.39], [0.88, 0.39], [0.65, 0.56],
+                      [0.73, 0.85], [0.50, 0.67], [0.27, 0.85], [0.35, 0.56],
+                      [0.12, 0.39], [0.41, 0.39]]
+            operations = [operation("polygon", points, "yellow")]
+        elif re.search(r"\btriangle\b", subject):
+            operations = [
+                operation("polygon", [[0.50, 0.18], [0.82, 0.78], [0.18, 0.78]], "blue")
+            ]
+        else:
+            operations = [
+                operation("rectangle", [[0.28, 0.25], [0.72, 0.72]], "blue"),
+                operation("line", [[0.28, 0.25], [0.72, 0.72]], "red"),
+            ]
+    else:
+        return None
+
+    return name, {"operations": operations}
+
+
+def _operation_to_stroke(
+    operation: dict,
+    canvas: tuple[int, int, int, int],
+) -> list[tuple[int, int]]:
+    left, top, width, height = canvas
+
+    def point(normalized: tuple[float, float]) -> tuple[int, int]:
+        x, y = normalized
+        return (
+            left + round(x * (width - 1)),
+            top + round(y * (height - 1)),
+        )
+
+    kind = operation["type"]
+    points = operation["points"]
+    if kind == "rectangle":
+        (x1, y1), (x2, y2) = points
+        x1, x2 = sorted((x1, x2))
+        y1, y2 = sorted((y1, y2))
+        points = [(x1, y1), (x2, y1), (x2, y2), (x1, y2), (x1, y1)]
+    elif kind == "ellipse":
+        (x1, y1), (x2, y2) = points
+        x1, x2 = sorted((x1, x2))
+        y1, y2 = sorted((y1, y2))
+        center_x, center_y = (x1 + x2) / 2, (y1 + y2) / 2
+        radius_x, radius_y = (x2 - x1) / 2, (y2 - y1) / 2
+        points = [
+            (
+                center_x + radius_x * math.cos(index * math.tau / 20),
+                center_y + radius_y * math.sin(index * math.tau / 20),
+            )
+            for index in range(21)
+        ]
+    elif kind == "curve":
+        p0, p1, p2, p3 = points
+        points = []
+        for index in range(21):
+            t = index / 20
+            inverse = 1 - t
+            points.append(tuple(
+                inverse ** 3 * p0[axis]
+                + 3 * inverse ** 2 * t * p1[axis]
+                + 3 * inverse * t ** 2 * p2[axis]
+                + t ** 3 * p3[axis]
+                for axis in (0, 1)
+            ))
+    elif kind == "polygon" and points[0] != points[-1]:
+        points = [*points, points[0]]
+
+    return [point(tuple(coordinate)) for coordinate in points]
+
+
+def _capture_paint_canvas(canvas: tuple[int, int, int, int]):
+    import numpy as np
+
+    left, top, width, height = canvas
+    image = np.asarray(pyautogui.screenshot())
+    return image[top:top + height, left:left + width].copy()
+
+
+def _drawing_status(player, message: str) -> None:
+    print(f"[PaintDrawing] {message}")
+    if player:
+        player.write_log(f"Drawing: {message}")
+
+
+def _execute_drawing_operations(
+    operations: list[dict],
+    canvas: tuple[int, int, int, int],
+    player=None,
+) -> tuple[str | None, int]:
+    selected_color = None
+    completed = 0
+    for index, operation in enumerate(operations, start=1):
+        color = operation["color"]
+        if color != selected_color:
+            color_error = _select_paint_color(color)
+            if color_error:
+                error = f"operation {index}: {color_error}"
+                _drawing_status(player, f"Execution failed: {error}")
+                return error, completed
+            selected_color = color
+
+        stroke = _operation_to_stroke(operation, canvas)
+        result = _draw_path(
+            [{"x": x, "y": y} for x, y in stroke],
+            duration=max(0.15, min(0.45, len(stroke) * 0.015)),
+        )
+        if not result.startswith("Drew a path"):
+            error = f"operation {index}: {result}"
+            _drawing_status(player, f"Execution failed: {error}")
+            return error, completed
+        completed += 1
+    return None, completed
+
+
+def _canvas_ink_pixel_count(image) -> int:
+    import numpy as np
+
+    return int(np.any(image < 245, axis=2).sum())
+
+
+def _canvas_changed_pixel_count(before, after) -> int:
+    return int(
+        (abs(after.astype("int16") - before.astype("int16")).max(axis=2) > 30).sum()
+    )
+
+
+def _apply_canvas_command(description: str, player, session, canvas, before) -> str | None:
+    lowered = description.casefold()
+    if re.search(r"\bundo\b", lowered):
+        modifications = session.get("modifications", [])
+        undo_count = (
+            modifications[-1]["operation_count"]
+            if modifications
+            else len(session.get("operations", []))
+        )
+        if undo_count < 1:
+            return "Drawing modification failed: there are no recorded operations to undo."
+        _drawing_status(player, f"Undo requested; reverting {undo_count} drawing operation(s).")
+        for _ in range(undo_count):
+            pyautogui.hotkey("ctrl", "z")
+        time.sleep(0.4)
+        after = _capture_paint_canvas(canvas)
+        changed_pixels = _canvas_changed_pixel_count(before, after)
+        if changed_pixels < 100:
+            return "Drawing undo failed: the Paint canvas did not visibly change."
+
+        session["operations"] = session.get("operations", [])[:-undo_count]
+        if modifications:
+            modifications.pop()
+        session["latest_request"] = description
+        if _canvas_ink_pixel_count(after) < 100:
+            _store_drawing_session(None)
+        else:
+            _store_drawing_session(session)
+        return (
+            f"Drew and verified the requested undo in Paint "
+            f"({undo_count} operation(s) reverted; {changed_pixels} changed pixels)."
+        )
+
+    if re.search(
+        r"\b(?:clear|wipe|erase)\s+(?:(?:the|all|entire)\s+)?"
+        r"(?:canvas|drawing|picture|everything|all)\b|"
+        r"^\s*(?:clear|wipe|erase)(?:\s+it)?[.!?]*\s*$",
+        lowered,
+    ):
+        _drawing_status(player, "Clear requested; clearing the existing Paint canvas.")
+        pyautogui.hotkey("ctrl", "a")
+        pyautogui.press("delete")
+        pyautogui.press("esc")
+        time.sleep(0.4)
+        after = _capture_paint_canvas(canvas)
+        if _canvas_ink_pixel_count(after) >= 100:
+            return "Drawing clear failed: Paint's canvas still contains visible marks."
+        _store_drawing_session(None)
+        changed_pixels = _canvas_changed_pixel_count(before, after)
+        return (
+            f"Drew and verified the canvas clear in Paint "
+            f"({changed_pixels} changed pixels)."
+        )
+    return None
+
+
+def _modify_paint_drawing(description: str, player, session: dict) -> str:
+    _drawing_status(
+        player,
+        f"Modification request received for existing {session['subject']}: {description}",
+    )
+    if session.get("application") != "Paint":
+        return "Drawing modification failed: the active drawing session is not in Paint."
+
+    try:
+        canvas, error = _prepare_paint_canvas()
+    except Exception as e:
+        _drawing_status(player, f"Modification setup failed: {type(e).__name__}: {e}")
+        traceback.print_exc()
+        return f"Drawing modification setup failed ({type(e).__name__}): {e}"
+    if error:
+        _drawing_status(player, f"Modification setup failed: {error}")
+        return f"Drawing modification setup failed: {error}"
+
+    left, top, width, height = canvas
+    expected_size = session["canvas_dimensions"]
+    if (width, height) != (expected_size["width"], expected_size["height"]):
+        error = (
+            f"Paint canvas size changed from "
+            f"{expected_size['width']}x{expected_size['height']} to {width}x{height}."
+        )
+        _drawing_status(player, f"Modification rejected: {error}")
+        return f"Drawing modification rejected: {error}"
+
+    try:
+        before = _capture_paint_canvas(canvas)
+        if _canvas_ink_pixel_count(before) < 100:
+            error = "The Paint canvas no longer contains the drawing from this session."
+            _drawing_status(player, f"Modification rejected: {error}")
+            return f"Drawing modification rejected: {error}"
+
+        command_result = _apply_canvas_command(description, player, session, canvas, before)
+        if command_result:
+            return command_result
+
+        stage = "AI modification-planning request"
+        _drawing_status(
+            player,
+            f"Planner request started for modification: Gemini {DRAWING_PLAN_MODEL} "
+            f"(up to {DRAWING_PLAN_MAX_ATTEMPTS} attempts), then OpenRouter "
+            f"openrouter/free if configured.",
+        )
+        fallback_name = None
+        try:
+            raw_plan = _generate_drawing_plan(description, drawing_session=session)
+            planner_provider = raw_plan.get(
+                "_planner_provider",
+                f"Gemini {DRAWING_PLAN_MODEL}",
+            )
+            _drawing_status(
+                player,
+                f"{planner_provider} response received; modification validation started.",
+            )
+            stage = f"{planner_provider} modification-plan validation"
+            operations = _validate_drawing_plan(raw_plan)
+        except Exception as e:
+            stage = getattr(e, "stage", stage)
+            _drawing_status(
+                player,
+                f"{stage} failed: {type(e).__name__}: {e}; trying local geometric fallback.",
+            )
+            print(
+                f"[PaintDrawing] {stage} failed for modification {description!r}: "
+                f"{type(e).__name__}: {e}"
+            )
+            traceback.print_exc()
+            fallback = _fallback_drawing_plan(description, drawing_session=session)
+            if fallback is None:
+                error = f"{type(e).__name__}: {e}"
+                _drawing_status(
+                    player,
+                    f"No local geometric fallback supports this modification; "
+                    f"existing drawing left unchanged ({error}).",
+                )
+                return (
+                    f"Drawing modification failed during {stage} ({error}); "
+                    "no local fallback is available."
+                )
+            fallback_name, raw_plan = fallback
+            _drawing_status(
+                player,
+                f"Using local {fallback_name} fallback after AI planner failure.",
+            )
+            try:
+                operations = _validate_drawing_plan(raw_plan)
+            except Exception as fallback_error:
+                _drawing_status(
+                    player,
+                    f"Local modification fallback validation failed: "
+                    f"{type(fallback_error).__name__}: {fallback_error}",
+                )
+                traceback.print_exc()
+                return (
+                    f"Drawing modification failed ({type(e).__name__}: {e}); local "
+                    f"fallback was invalid ({type(fallback_error).__name__}: {fallback_error})."
+                )
+
+        tool_error = _select_paint_pencil()
+        if tool_error:
+            _drawing_status(player, f"Modification could not start: {tool_error}")
+            return f"Drawing modification failed: {tool_error}"
+        execution_error, completed_operations = _execute_drawing_operations(
+            operations,
+            canvas,
+            player,
+        )
+        if completed_operations:
+            session["operations"].extend(
+                copy.deepcopy(operations[:completed_operations])
+            )
+            session.setdefault("modifications", []).append({
+                "request": description,
+                "operation_count": completed_operations,
+                "verified": False,
+            })
+            session["latest_request"] = description
+            _store_drawing_session(session)
+        if execution_error:
+            return f"Drawing modification failed: {execution_error}"
+
+        _drawing_status(player, "Modification actions executed; verifying the Paint canvas.")
+        time.sleep(0.4)
+        after = _capture_paint_canvas(canvas)
+        changed_pixels = _canvas_changed_pixel_count(before, after)
+        if changed_pixels < 100:
+            error = f"canvas changed by only {changed_pixels} pixels; modification was not verified."
+            _drawing_status(player, f"Modification verification failed: {error}")
+            return f"Drawing modification verification failed: {error}"
+
+        session["modifications"][-1]["verified"] = True
+        _store_drawing_session(session)
+        result = (
+            f"Drew and verified modification '{description}' on the existing "
+            f"{session['subject']} in Paint "
+            f"({len(operations)} new operations; {changed_pixels} changed pixels"
+            + (f"; local {fallback_name} fallback" if fallback_name else "")
+            + ")."
+        )
+        _drawing_status(player, f"Verified modification: {description} ({changed_pixels} changed pixels).")
+        return result
+    except Exception as e:
+        _drawing_status(player, f"Modification execution failed: {type(e).__name__}: {e}")
+        traceback.print_exc()
+        return f"Drawing modification execution failed ({type(e).__name__}): {e}"
+
+
+def _draw_paint_object(description: str, player=None) -> str:
+    if not isinstance(description, str) or not description.strip():
+        error = "Drawing plan generation failed: no drawing subject was provided."
+        _drawing_status(player, error)
+        return error
+    description = description.strip()
+    session = _get_drawing_session()
+    if is_drawing_modification(description, has_session=bool(session)):
+        if not session:
+            error = "Drawing modification rejected: no active Paint drawing session. Draw an object first."
+            _drawing_status(player, error)
+            return error
+        return _modify_paint_drawing(description, player, session)
+
+    _drawing_status(player, f"Request received: {description}")
+    stage = "AI planning request"
+    try:
+        _drawing_status(
+            player,
+            f"Planner request started: Gemini {DRAWING_PLAN_MODEL} "
+            f"(up to {DRAWING_PLAN_MAX_ATTEMPTS} attempts), then OpenRouter "
+            f"openrouter/free if configured.",
+        )
+        raw_plan = _generate_drawing_plan(description)
+        planner_provider = raw_plan.get(
+            "_planner_provider",
+            f"Gemini {DRAWING_PLAN_MODEL}",
+        )
+        _drawing_status(
+            player,
+            f"{planner_provider} response received; drawing-plan validation started.",
+        )
+        stage = f"{planner_provider} plan validation"
+        operations = _validate_drawing_plan(raw_plan)
+    except Exception as e:
+        stage = getattr(e, "stage", stage)
+        error_detail = f"{type(e).__name__}: {e}"
+        _drawing_status(player, f"{stage} failed: {error_detail}")
+        print(f"[PaintDrawing] {stage} failed for {description!r}: {error_detail}")
+        traceback.print_exc()
+        fallback = _fallback_drawing_plan(description)
+        if fallback is None:
+            return (
+                f"Drawing planning failed during {stage}: {error_detail}; "
+                "no local fallback is available for this subject."
+            )
+        fallback_name, raw_plan = fallback
+        _drawing_status(
+            player,
+            f"Using local {fallback_name} fallback after planner failure: {error_detail}",
+        )
+        try:
+            operations = _validate_drawing_plan(raw_plan)
+        except Exception as fallback_error:
+            _drawing_status(
+                player,
+                f"Local fallback validation failed: "
+                f"{type(fallback_error).__name__}: {fallback_error}",
+            )
+            traceback.print_exc()
+            return (
+                f"Drawing planning failed ({error_detail}); local {fallback_name} "
+                f"fallback was invalid: {type(fallback_error).__name__}: {fallback_error}"
+            )
+    else:
+        fallback_name = None
+        error_detail = None
+    plan_source = (
+        f"Local {fallback_name} fallback"
+        if fallback_name
+        else f"AI plan from {planner_provider}"
+    )
+    _drawing_status(
+        player,
+        f"{plan_source} validated: {len(operations)} operations.",
+    )
+
+    try:
+        canvas, error = _prepare_paint_canvas()
+    except Exception as e:
+        _drawing_status(player, f"Execution could not start: {type(e).__name__}: {e}")
+        print(f"[PaintDrawing] Could not prepare Paint for {description!r}")
+        traceback.print_exc()
+        return f"Drawing execution failed while preparing Paint ({type(e).__name__}): {e}"
+    if error:
+        _drawing_status(player, f"Execution could not start: {error}")
+        return f"Could not draw in Paint: {error}"
+    left, top, width, height = canvas
+    if width < 300 or height < 200:
+        error = f"Paint's canvas is too small ({width}x{height})."
+        _drawing_status(player, f"Execution could not start: {error}")
+        return f"Could not draw; {error}"
+    try:
+        tool_error = _select_paint_pencil()
+    except Exception as e:
+        _drawing_status(player, f"Execution could not start: {type(e).__name__}: {e}")
+        print(f"[PaintDrawing] Could not select Paint drawing tool for {description!r}")
+        traceback.print_exc()
+        return f"Drawing execution failed while selecting Paint tool ({type(e).__name__}): {e}"
+    if tool_error:
+        _drawing_status(player, f"Execution could not start: {tool_error}")
+        return f"Could not draw in Paint: {tool_error}"
+
+    try:
+        before = _capture_paint_canvas(canvas)
+        selected_color = None
+        for index, operation in enumerate(operations, start=1):
+            color = operation["color"]
+            if color != selected_color:
+                color_error = _select_paint_color(color)
+                if color_error:
+                    error = f"operation {index}: {color_error}"
+                    _drawing_status(player, f"Execution failed: {error}")
+                    return f"Drawing execution failed at {error}"
+                selected_color = color
+
+            stroke = _operation_to_stroke(operation, canvas)
+            result = _draw_path(
+                [{"x": x, "y": y} for x, y in stroke],
+                duration=max(0.15, min(0.45, len(stroke) * 0.015)),
+            )
+            if not result.startswith("Drew a path"):
+                error = f"operation {index}: {result}"
+                _drawing_status(player, f"Execution failed: {error}")
+                return f"Drawing execution failed at {error}"
+
+        _drawing_status(player, "Drawing actions executed; verifying the Paint canvas.")
+        time.sleep(0.4)
+        after = _capture_paint_canvas(canvas)
+        changed_pixels = int(
+            (abs(after.astype("int16") - before.astype("int16")).max(axis=2) > 30).sum()
+        )
+        if changed_pixels < 100:
+            error = f"canvas changed by only {changed_pixels} pixels; drawing was not verified."
+            _drawing_status(player, f"Verification failed: {error}")
+            return f"Drawing verification failed: {error}"
+        result = (
+            f"Drew and verified {description} in Paint "
+            f"({len(operations)} operations; {changed_pixels} changed pixels; {plan_source}"
+            + (f" after planner failure: {error_detail}" if error_detail else "")
+            + ")."
+        )
+        _store_drawing_session({
+            "subject": _drawing_subject(description),
+            "application": "Paint",
+            "canvas_dimensions": {"width": width, "height": height},
+            "operations": copy.deepcopy(operations),
+            "modifications": [],
+            "latest_request": description,
+        })
+        _drawing_status(player, f"Verified: {description} ({changed_pixels} changed pixels).")
+        return result
+    except Exception as e:
+        _drawing_status(player, f"Execution/verification failed: {type(e).__name__}: {e}")
+        print(f"[PaintDrawing] Execution/verification failed for {description!r}")
+        traceback.print_exc()
+        return f"Drawing execution/verification failed ({type(e).__name__}): {e}"
+
+
+def _draw_paint_robot() -> str:
+    import numpy as np
+
+    canvas, error = _prepare_paint_canvas()
+    if error:
+        return f"Could not prepare Paint for the robot drawing: {error}"
     if not _paint_canvas_is_blank(canvas):
         return "Paint's canvas already contains artwork; no changes were made. Open a blank canvas and retry."
     tool_error = _select_paint_pencil()
     if tool_error:
         return f"{tool_error}; no drawing was made."
+    color_error = _select_paint_color("black")
+    if color_error:
+        return f"{color_error}; no drawing was made."
 
     left, top, width, height = canvas
     unit = min(width * 0.12, height * 0.105)
@@ -615,6 +1875,126 @@ def _draw_paint_robot() -> str:
     except Exception as e:
         return f"Paint robot drawing failed: {e}"
 
+
+def _draw_paint_spacecraft() -> str:
+    import numpy as np
+
+    canvas, error = _prepare_paint_canvas()
+    if error:
+        return f"Could not prepare Paint for the spacecraft drawing: {error}"
+
+    left, top, width, height = canvas
+    if width < 500 or height < 350:
+        return f"Could not draw spacecraft; detected canvas is too small ({width}x{height})."
+
+    tool_error = _select_paint_pencil()
+    if tool_error:
+        return f"Could not draw spacecraft: {tool_error}"
+    color_error = _select_paint_color("black")
+    if color_error:
+        return f"Could not draw spacecraft: {color_error}"
+
+    before_screen = pyautogui.screenshot()
+    before = np.asarray(before_screen)[top:top + height, left:left + width].copy()
+
+    def point(x_ratio: float, y_ratio: float) -> tuple[int, int]:
+        return left + round(width * x_ratio), top + round(height * y_ratio)
+
+    def ellipse(
+        center_x: float,
+        center_y: float,
+        radius_x: float,
+        radius_y: float,
+    ) -> list[tuple[int, int]]:
+        return [
+            point(
+                center_x + radius_x * math.cos(angle),
+                center_y + radius_y * math.sin(angle),
+            )
+            for angle in [index * math.tau / 32 for index in range(33)]
+        ]
+
+    paths = [
+        [(0.50, 0.10), (0.56, 0.24), (0.61, 0.62), (0.59, 0.73),
+         (0.55, 0.77), (0.45, 0.77), (0.41, 0.73), (0.39, 0.62),
+         (0.44, 0.24), (0.50, 0.10)],
+        [(0.43, 0.40), (0.30, 0.44), (0.13, 0.67), (0.35, 0.63),
+         (0.42, 0.72), (0.44, 0.60)],
+        [(0.57, 0.40), (0.70, 0.44), (0.87, 0.67), (0.65, 0.63),
+         (0.58, 0.72), (0.56, 0.60)],
+        [(0.31, 0.46), (0.39, 0.49), (0.44, 0.61)],
+        [(0.69, 0.46), (0.61, 0.49), (0.56, 0.61)],
+        [(0.41, 0.68), (0.34, 0.72), (0.40, 0.75)],
+        [(0.59, 0.68), (0.66, 0.72), (0.60, 0.75)],
+        [(0.50, 0.15), (0.46, 0.25), (0.54, 0.25), (0.50, 0.15)],
+        [(0.50, 0.31), (0.46, 0.35), (0.46, 0.39), (0.50, 0.42),
+         (0.54, 0.39), (0.54, 0.35), (0.50, 0.31)],
+        [(0.50, 0.45), (0.47, 0.48), (0.47, 0.52), (0.50, 0.55),
+         (0.53, 0.52), (0.53, 0.48), (0.50, 0.45)],
+        [(0.50, 0.58), (0.47, 0.61), (0.47, 0.65), (0.50, 0.68),
+         (0.53, 0.65), (0.53, 0.61), (0.50, 0.58)],
+        [(0.43, 0.70), (0.42, 0.77), (0.47, 0.77), (0.47, 0.70)],
+        [(0.57, 0.70), (0.58, 0.77), (0.53, 0.77), (0.53, 0.70)],
+        [(0.43, 0.79), (0.41, 0.84), (0.45, 0.82), (0.44, 0.90),
+         (0.49, 0.83), (0.47, 0.79)],
+        [(0.49, 0.79), (0.48, 0.86), (0.50, 0.84), (0.52, 0.92),
+         (0.52, 0.84), (0.51, 0.79)],
+        [(0.53, 0.79), (0.51, 0.83), (0.56, 0.90), (0.55, 0.82),
+         (0.59, 0.84), (0.57, 0.79)],
+        [(0.44, 0.28), (0.47, 0.30), (0.50, 0.29), (0.53, 0.30),
+         (0.56, 0.28)],
+        [(0.43, 0.57), (0.46, 0.59), (0.50, 0.60), (0.54, 0.59),
+         (0.57, 0.57)],
+    ]
+    strokes = [[point(x, y) for x, y in path] for path in paths]
+    strokes.extend(
+        ellipse(*spec)
+        for spec in (
+            (0.50, 0.20, 0.025, 0.025),
+            (0.50, 0.37, 0.022, 0.026),
+            (0.50, 0.50, 0.022, 0.026),
+            (0.50, 0.63, 0.022, 0.026),
+        )
+    )
+
+    margin = 8
+    for stroke in strokes:
+        if any(
+            x < left + margin or x >= left + width - margin
+            or y < top + margin or y >= top + height - margin
+            for x, y in stroke
+        ):
+            return "Could not draw spacecraft; its planned strokes exceed the detected canvas."
+
+    try:
+        for stroke in strokes:
+            result = _draw_path(
+                [{"x": x, "y": y} for x, y in stroke],
+                duration=max(0.2, min(0.8, len(stroke) * 0.025)),
+            )
+            if not result.startswith("Drew a path"):
+                return f"Could not complete spacecraft drawing: {result}"
+            time.sleep(0.08)
+
+        time.sleep(0.5)
+        after = np.asarray(pyautogui.screenshot())[
+            top:top + height, left:left + width
+        ]
+        diff = np.abs(after.astype("int16") - before.astype("int16"))
+        changed_pixels = int(np.count_nonzero(np.max(diff, axis=2) > 30))
+        if changed_pixels < 100:
+            return (
+                "Paint spacecraft drawing failed: the canvas did not show enough pixel "
+                "changes to verify the strokes."
+            )
+        return (
+            f"Drew and verified a spacecraft on Paint's canvas "
+            f"({len(strokes)} strokes; {changed_pixels} changed pixels)."
+        )
+    except Exception as e:
+        return f"Paint spacecraft drawing failed: {e}"
+
+
 def _screen_find(description: str) -> tuple[int, int] | None:
     import base64
     from or_client import client
@@ -687,6 +2067,8 @@ def computer_control(
       screen_find   — AI element finder (returns x,y)
       screen_click  — AI element finder + click
       draw_robot    — maximize Paint, locate its canvas, and draw a robot
+      draw_spacecraft — focus Paint, locate its canvas, draw a spacecraft, and verify ink
+      draw_object   — plan and draw a natural-language subject, then verify visible canvas changes
       random_data   — generate fake form data
       user_data     — pull real data from memory
     """
@@ -738,6 +2120,21 @@ def computer_control(
 
         if action == "draw_robot":
             return _draw_paint_robot()
+
+        if action == "draw_spacecraft":
+            return _draw_paint_spacecraft()
+
+        if action == "draw_object":
+            if not _PAINT_DRAWING_LOCK.acquire(blocking=False):
+                message = "Drawing request rejected: another Paint drawing is already in progress."
+                print(f"[PaintDrawing] {message}")
+                if player:
+                    player.write_log(f"Drawing: {message}")
+                return message
+            try:
+                return _draw_paint_object(params.get("description", ""), player=player)
+            finally:
+                _PAINT_DRAWING_LOCK.release()
 
         if action == "hotkey":
             raw  = params.get("keys", "")
@@ -816,4 +2213,8 @@ def computer_control(
 
     except Exception as e:
         print(f"[ComputerControl] ❌ {action}: {e}")
+        if action == "draw_object":
+            if player:
+                player.write_log(f"Drawing: Dispatch failed: {type(e).__name__}: {e}")
+            traceback.print_exc()
         return f"computer_control '{action}' failed: {e}"

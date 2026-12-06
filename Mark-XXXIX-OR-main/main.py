@@ -1,8 +1,11 @@
 import asyncio
 import threading
 import json
+import re
 import sys
 import traceback
+import time
+import unicodedata
 from pathlib import Path
 
 import sounddevice as sd
@@ -29,7 +32,11 @@ from actions.file_controller   import file_controller
 from actions.code_helper       import code_helper
 from actions.dev_agent         import dev_agent
 from actions.web_search        import web_search as web_search_action
-from actions.computer_control  import computer_control
+from actions.computer_control  import (
+    computer_control,
+    has_active_drawing_session,
+    is_drawing_modification,
+)
 from actions.game_updater      import game_updater
 
 
@@ -47,6 +54,70 @@ CHANNELS            = 1
 SEND_SAMPLE_RATE    = 16000
 RECEIVE_SAMPLE_RATE = 24000
 CHUNK_SIZE          = 1024
+INPUT_QUEUE_SIZE    = 20
+PLAYBACK_QUEUE_SIZE = 48
+PLAYBACK_BATCH_BYTES = RECEIVE_SAMPLE_RATE * CHANNELS * 2 // 10
+_PLAYBACK_TURN_END = object()
+_PLAYBACK_INTERRUPTED = object()
+
+
+def _is_english_transcription(text: str, language_code: str | None = None) -> bool:
+    letters = [
+        char for char in text
+        if unicodedata.category(char).startswith("L")
+    ]
+    if not letters:
+        return False
+    # Transcript text is authoritative; Live API language metadata can be wrong.
+    latin_letters = sum(
+        "LATIN" in unicodedata.name(char, "")
+        for char in letters
+    )
+    return latin_letters / len(letters) >= 0.8
+
+
+def _is_drawing_request(text: str) -> bool:
+    if re.search(r"\b(?:python|code|program|script)\b", text, re.IGNORECASE):
+        return False
+    return bool(
+        re.search(r"\b(?:draw|sketch|illustrate)\b", text, re.IGNORECASE)
+        or re.search(
+            r"\b(?:create|make)\s+(?:me\s+)?(?:a|an)\s+"
+            r"(?:drawing|picture|sketch|illustration)\b",
+            text,
+            re.IGNORECASE,
+        )
+        or re.search(
+            r"\bpaint\s+(?:me\s+)?(?:a|an|the|this|that)\b",
+            text,
+            re.IGNORECASE,
+        )
+    )
+
+
+def _merge_transcription(current: str, incoming: str) -> str:
+    current = current.strip()
+    incoming = incoming.strip()
+    if not current:
+        return incoming
+    if not incoming:
+        return current
+
+    current_folded = current.casefold()
+    incoming_folded = incoming.casefold()
+    if current_folded.startswith(incoming_folded):
+        return current
+    if incoming_folded.startswith(current_folded):
+        return incoming
+
+    current_words = current.split()
+    incoming_words = incoming.split()
+    for overlap in range(min(len(current_words), len(incoming_words)), 0, -1):
+        left = [word.strip(".,!?;:").casefold() for word in current_words[-overlap:]]
+        right = [word.strip(".,!?;:").casefold() for word in incoming_words[:overlap]]
+        if left == right:
+            return " ".join(current_words + incoming_words[overlap:])
+    return f"{current} {incoming}"
 
 
 def _get_api_key() -> str:
@@ -319,8 +390,9 @@ TOOL_DECLARATIONS = [
         "name": "agent_task",
         "description": (
             "Executes complex multi-step tasks requiring multiple tools or sequential UI interaction. "
-            "Examples: 'research X and save to file', 'find and organize files', "
-            "'open Paint and draw a robot'. "
+            "Examples: 'research X and save to file' or 'find and organize files'. "
+            "For new Paint drawings and edits to the current Paint drawing, use computer_control "
+            "action draw_object directly; do not queue them as agent_task. "
             "DO NOT use for single commands. NEVER use for Steam/Epic — use game_updater."
         ),
         "parameters": {
@@ -337,12 +409,17 @@ TOOL_DECLARATIONS = [
         "description": (
             "Controls the active Windows desktop: type Unicode/multiline text, use keyboard shortcuts, "
             "click/double/right-click, move/drag/draw, scroll, inspect windows, capture/observe screenshots, "
-            "and locate UI elements. Use observe or screen_click when UI state matters."
+            "and locate UI elements. For any natural-language drawing request, use draw_object with the "
+            "requested subject; it creates and validates a structured drawing plan, draws it in Paint, "
+            "uses the latest finalized English user request rather than stale tool arguments, and verifies "
+            "visible canvas changes before reporting success. It also applies incremental edits to the "
+            "current Paint drawing without redrawing unchanged parts. Drawing is distinct from observing "
+            "or searching the desktop."
         ),
         "parameters": {
             "type": "OBJECT",
             "properties": {
-                "action":      {"type": "STRING", "description": "type | smart_type | click | double_click | right_click | hotkey | press | scroll | move | drag | draw_path | copy | paste | screenshot | observe | active_window | maximize_window | wait | clear_field | focus_window | screen_find | screen_click | draw_robot | random_data | user_data"},
+                "action":      {"type": "STRING", "description": "type | smart_type | click | double_click | right_click | hotkey | press | scroll | move | drag | draw_path | draw_object | copy | paste | screenshot | observe | active_window | maximize_window | wait | clear_field | focus_window | screen_find | screen_click | random_data | user_data"},
                 "text":        {"type": "STRING", "description": "Text to type or paste"},
                 "x":           {"type": "INTEGER", "description": "X coordinate"},
                 "y":           {"type": "INTEGER", "description": "Y coordinate"},
@@ -352,7 +429,7 @@ TOOL_DECLARATIONS = [
                 "amount":      {"type": "INTEGER", "description": "Scroll amount (default: 3)"},
                 "seconds":     {"type": "NUMBER",  "description": "Seconds to wait"},
                 "title":       {"type": "STRING",  "description": "Window title for focus_window"},
-                "description": {"type": "STRING",  "description": "Element description for screen_find/screen_click"},
+                "description": {"type": "STRING", "description": "Natural-language subject for draw_object; UI element description for screen_find/screen_click"},
                 "type":        {"type": "STRING",  "description": "Data type for random_data"},
                 "field":       {"type": "STRING",  "description": "Field for user_data: name|email|city"},
                 "clear_first": {"type": "BOOLEAN", "description": "Clear field before typing (default: true)"},
@@ -528,11 +605,51 @@ class JarvisLive:
         self._loop          = None
         self._is_speaking   = False
         self._speaking_lock = threading.Lock()
+        self._unreliable_audio_input = False
+        self._audio_generation = 0
+        self._input_audio_drops = 0
+        self._user_request_lock = threading.Lock()
+        self._latest_user_request = None
+        self._user_request_sequence = 0
+        self._consumed_drawing_sequence = 0
         self.ui.on_text_command = self._on_text_command
+
+    def _record_latest_user_request(self, text: str) -> None:
+        with self._user_request_lock:
+            self._user_request_sequence += 1
+            self._latest_user_request = text.strip() or None
+
+    def _peek_latest_user_request(self) -> str | None:
+        with self._user_request_lock:
+            return self._latest_user_request
+
+    def _claim_latest_drawing_request(self) -> str | None:
+        with self._user_request_lock:
+            request = self._latest_user_request
+            sequence = self._user_request_sequence
+            is_new_drawing = _is_drawing_request(request or "")
+            active_session = has_active_drawing_session()
+            is_modification = (
+                active_session
+                and is_drawing_modification(request or "", has_session=True)
+            )
+            if (
+                not request
+                or sequence <= self._consumed_drawing_sequence
+                or not (is_new_drawing or is_modification)
+            ):
+                return None
+            self._consumed_drawing_sequence = sequence
+            return request
 
     def _on_text_command(self, text: str):
         if not self._loop or not self.session:
             return
+        self._unreliable_audio_input = False
+        self._record_latest_user_request(text)
+        from actions.confirmation import note_user_turn, update_user_turn_text
+        note_user_turn(text)
+        update_user_turn_text(text)
         asyncio.run_coroutine_threadsafe(
             self.session.send_client_content(
                 turns={"parts": [{"text": text}]},
@@ -599,11 +716,38 @@ witty when appropriate, and exceptionally articulate.
 Address the user as Sir when appropriate.
 """)
         parts.append(sys_prompt)
+        parts.append("""
+ENGLISH LANGUAGE POLICY:
+- English is JARVIS's default and required language for all spoken and written responses.
+- Understand incoming speech as English; the speech transcription is explicitly biased to en-US.
+- Never translate English speech or switch languages based on detected speech, transcription,
+  accent, locale, names, or conversation context.
+- Use another response language only when the user explicitly requests that language.
+- If speech is unclear or transcribed as a different language, ask the user to repeat or clarify
+  in English. Do not infer a command from an unreliable transcription.
+- Use the transcription text itself to determine whether it is English; language-code metadata is
+  advisory and must not override clearly Latin-script English text.
+- Keep activity-log speech transcriptions and assistant response transcriptions in English.
+""")
+        parts.append("""
+DRAWING POLICY:
+- For any request to draw an object or scene in Paint, call computer_control with action
+  draw_object and pass the requested subject in description.
+- When a Paint drawing session is active, route follow-up requests to add, change, move, remove,
+  resize, undo, or clear drawing content through draw_object as incremental edits to that session.
+- Do not redraw existing content for a modification. Preserve the active subject and canvas context.
+- Do not substitute opening Paint, describing a drawing, listing files, or searching the screen
+  for actually drawing; wait for the tool's verified result before claiming completion.
+- Use the latest finalized English user request as the drawing subject. Ignore stale subjects from
+  prior turns or conversation examples. Report planning, execution, or verification failures exactly.
+""")
 
         return types.LiveConnectConfig(
             response_modalities=["AUDIO"],
             output_audio_transcription={},
-            input_audio_transcription={},
+            input_audio_transcription=types.AudioTranscriptionConfig(
+                language_codes=["en-US"],
+            ),
             system_instruction="\n".join(parts),
             tools=[{"function_declarations": TOOL_DECLARATIONS}],
             session_resumption=types.SessionResumptionConfig(),
@@ -620,6 +764,75 @@ Address the user as Sir when appropriate.
     async def _execute_tool(self, fc) -> types.FunctionResponse:
         name = fc.name
         args = dict(fc.args or {})
+
+        if self._unreliable_audio_input:
+            self.ui.write_log(
+                "SYS: Command paused because speech was not recognized as English."
+            )
+            if not self.ui.muted:
+                self.ui.set_state("LISTENING")
+            return types.FunctionResponse(
+                id=fc.id,
+                name=name,
+                response={
+                    "result": (
+                        "Do not execute this command. No reliable English transcript was captured "
+                        "for the current user turn."
+                    )
+                },
+            )
+
+        drawing_request = None
+        is_agent_drawing = (
+            name == "agent_task"
+            and (
+                _is_drawing_request(str(args.get("goal", "")))
+                or (
+                    has_active_drawing_session()
+                    and is_drawing_modification(
+                        str(args.get("goal", "")),
+                        has_session=True,
+                    )
+                )
+            )
+        )
+        is_direct_drawing = (
+            name == "computer_control"
+            and str(args.get("action", "")).casefold() == "draw_object"
+        )
+        if is_agent_drawing or is_direct_drawing:
+            drawing_request = self._claim_latest_drawing_request()
+            if not drawing_request:
+                latest_request = self._peek_latest_user_request()
+                if is_drawing_modification(latest_request or ""):
+                    error = (
+                        "Drawing modification rejected: no active Paint drawing session "
+                        "is available. Draw an object before requesting edits."
+                    )
+                else:
+                    error = (
+                        "Drawing request rejected: no fresh finalized English drawing request "
+                        "is available. No drawing action was started."
+                    )
+                print(f"[JARVIS] {error}")
+                self.ui.write_log(f"ERR: {error}")
+                if not self.ui.muted:
+                    self.ui.set_state("LISTENING")
+                return types.FunctionResponse(
+                    id=fc.id,
+                    name=name,
+                    response={"result": error},
+                )
+            proposed = args.get("description", "") if is_direct_drawing else args.get("goal", "")
+            if proposed and str(proposed).strip().casefold() != drawing_request.casefold():
+                print(
+                    "[JARVIS] Replacing stale drawing subject "
+                    f"{str(proposed).strip()!r} with latest request {drawing_request!r}."
+                )
+            if is_direct_drawing:
+                args["description"] = drawing_request
+            else:
+                args["goal"] = drawing_request
 
         print(f"[JARVIS] 🔧 {name}  {args}")
         self.ui.set_state("THINKING")
@@ -704,11 +917,23 @@ Address the user as Sir when appropriate.
                 result = r or "Done."
 
             elif name == "agent_task":
-                from agent.task_queue import get_queue, TaskPriority
-                priority_map = {"low": TaskPriority.LOW, "normal": TaskPriority.NORMAL, "high": TaskPriority.HIGH}
-                priority = priority_map.get(args.get("priority", "normal").lower(), TaskPriority.NORMAL)
-                task_id  = get_queue().submit(goal=args.get("goal", ""), priority=priority, speak=self.speak)
-                result   = f"Task started (ID: {task_id})."
+                if drawing_request:
+                    result = await loop.run_in_executor(
+                        None,
+                        lambda: computer_control(
+                            {
+                                "action": "draw_object",
+                                "description": drawing_request,
+                            },
+                            player=self.ui,
+                        ),
+                    )
+                else:
+                    from agent.task_queue import get_queue, TaskPriority
+                    priority_map = {"low": TaskPriority.LOW, "normal": TaskPriority.NORMAL, "high": TaskPriority.HIGH}
+                    priority = priority_map.get(args.get("priority", "normal").lower(), TaskPriority.NORMAL)
+                    task_id  = get_queue().submit(goal=args.get("goal", ""), priority=priority, speak=self.speak)
+                    result   = f"Task started (ID: {task_id})."
 
             elif name == "web_search":
                 r = await loop.run_in_executor(None, lambda: web_search_action(parameters=args, player=self.ui))
@@ -742,9 +967,9 @@ Address the user as Sir when appropriate.
             result = f"Tool '{name}' failed: {e}"
             traceback.print_exc()
             self.speak_error(name, e)
-
-        if not self.ui.muted:
-            self.ui.set_state("LISTENING")
+        finally:
+            if not self.ui.muted:
+                self.ui.set_state("LISTENING")
 
         print(f"[JARVIS] 📤 {name} → {str(result)[:80]}")
 
@@ -758,6 +983,33 @@ Address the user as Sir when appropriate.
             msg = await self.out_queue.get()
             await self.session.send_realtime_input(media=msg)
 
+    def _enqueue_input_audio(self, data: bytes) -> None:
+        if self.out_queue is None:
+            return
+        message = {"data": data, "mime_type": "audio/pcm"}
+        try:
+            self.out_queue.put_nowait(message)
+        except asyncio.QueueFull:
+            try:
+                self.out_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+            try:
+                self.out_queue.put_nowait(message)
+            except asyncio.QueueFull:
+                self._input_audio_drops += 1
+                if self._input_audio_drops % 100 == 1:
+                    print("[JARVIS] ⚠️ Input audio queue is full; dropping stale audio.")
+
+    def _discard_pending_audio(self) -> None:
+        if self.audio_in_queue is None:
+            return
+        while True:
+            try:
+                self.audio_in_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+
     async def _listen_audio(self):
         print("[JARVIS] 🎤 Mic started")
         loop = asyncio.get_event_loop()
@@ -767,10 +1019,7 @@ Address the user as Sir when appropriate.
                 jarvis_speaking = self._is_speaking
             if not jarvis_speaking and not self.ui.muted:
                 data = indata.tobytes()
-                loop.call_soon_threadsafe(
-                    self.out_queue.put_nowait,
-                    {"data": data, "mime_type": "audio/pcm"}
-                )
+                loop.call_soon_threadsafe(self._enqueue_input_audio, data)
 
         try:
             with sd.InputStream(
@@ -789,60 +1038,124 @@ Address the user as Sir when appropriate.
 
     async def _receive_audio(self):
         print("[JARVIS] 👂 Recv started")
-        out_buf, in_buf = [], []
+        out_text = ""
+        in_text = ""
         input_turn_noted = False
+        input_transcription_seen = False
+        input_transcription_accepted = False
+        input_transcription_rejected = False
+        output_transcription_rejected = False
 
         try:
             while True:
                 async for response in self.session.receive():
 
-                    if response.data:
-                        self.audio_in_queue.put_nowait(response.data)
+                    sc = response.server_content
+                    if sc and getattr(sc, "interrupted", False):
+                        self._audio_generation += 1
+                        self._discard_pending_audio()
+                        self.audio_in_queue.put_nowait(
+                            (self._audio_generation, _PLAYBACK_INTERRUPTED)
+                        )
+                        self.set_speaking(False)
 
-                    if response.server_content:
-                        sc = response.server_content
+                    if response.data:
+                        self.set_speaking(True)
+                        await self.audio_in_queue.put(
+                            (self._audio_generation, response.data)
+                        )
+
+                    if sc:
 
                         if sc.output_transcription and sc.output_transcription.text:
                             self.set_speaking(True)
-                            txt = sc.output_transcription.text.strip()
+                            transcription = sc.output_transcription
+                            txt = (transcription.text or "").strip()
                             if txt:
-                                out_buf.append(txt)
+                                if transcription.finished is not False and _is_english_transcription(
+                                    txt, transcription.language_code
+                                ):
+                                    out_text = _merge_transcription(out_text, txt)
+                                elif transcription.finished is not False:
+                                    output_transcription_rejected = True
 
                         if sc.input_transcription and sc.input_transcription.text:
-                            txt = sc.input_transcription.text.strip()
+                            transcription = sc.input_transcription
+                            txt = (transcription.text or "").strip()
                             if txt:
-                                in_buf.append(txt)
-                                user_text = " ".join(in_buf).strip()
-                                if not input_turn_noted:
-                                    from actions.confirmation import note_user_turn
-                                    note_user_turn(user_text)
-                                    input_turn_noted = True
-                                else:
+                                if not input_transcription_seen:
+                                    self._unreliable_audio_input = False
+                                    self._record_latest_user_request("")
+                                input_transcription_seen = True
+                                if transcription.finished is not False and _is_english_transcription(
+                                    txt, transcription.language_code
+                                ):
+                                    in_text = _merge_transcription(in_text, txt)
+                                    input_transcription_accepted = True
+                                    input_transcription_rejected = False
+                                    self._unreliable_audio_input = False
+                                    self._record_latest_user_request(in_text)
+                                    language = (transcription.language_code or "").split("-", 1)[0].casefold()
+                                    if language and language != "en":
+                                        print(
+                                            "[JARVIS] ⚠️ Ignoring conflicting transcript language "
+                                            f"metadata {transcription.language_code!r}; Latin-script "
+                                            "English text was accepted."
+                                        )
+                                    from actions.confirmation import note_user_turn, update_user_turn_text
+                                    if not input_turn_noted:
+                                        note_user_turn(in_text)
+                                        input_turn_noted = True
+                                    else:
+                                        update_user_turn_text(in_text)
+                                elif transcription.finished is not False and not input_transcription_accepted:
+                                    input_transcription_rejected = True
+                                    self._unreliable_audio_input = True
                                     from actions.confirmation import update_user_turn_text
-                                    update_user_turn_text(user_text)
+                                    update_user_turn_text("")
 
                         if sc.turn_complete:
-                            self.set_speaking(False)
+                            await self.audio_in_queue.put(
+                                (self._audio_generation, _PLAYBACK_TURN_END)
+                            )
 
-                            full_in = " ".join(in_buf).strip()
-                            if full_in:
+                            full_in = "" if input_transcription_rejected else in_text.strip()
+                            if input_transcription_seen and full_in:
                                 self.ui.write_log(f"You: {full_in}")
-                                from actions.confirmation import update_user_turn_text
+                                from actions.confirmation import note_user_turn, update_user_turn_text
+                                if not input_turn_noted:
+                                    note_user_turn(full_in)
                                 update_user_turn_text(full_in)
-                            in_buf = []
-                            input_turn_noted = False
+                            elif input_transcription_seen:
+                                from actions.confirmation import note_user_turn, update_user_turn_text
+                                if not input_turn_noted:
+                                    note_user_turn("")
+                                update_user_turn_text("")
+                                self.ui.write_log(
+                                    "You: [Speech was not recognized as English; please repeat in English.]"
+                                )
 
-                            full_out = " ".join(out_buf).strip()
-                            if full_out:
-                                self.ui.write_log(f"Jarvis: {full_out}")
-                            out_buf = []
+                            if output_transcription_rejected and not out_text:
+                                self.ui.write_log(
+                                    "Jarvis: [Response transcription was not available in English.]"
+                                )
+                            elif out_text:
+                                self.ui.write_log(f"Jarvis: {out_text}")
 
                             if full_in and len(full_in) > 5:
                                 threading.Thread(
                                     target=_update_memory_async,
-                                    args=(full_in, full_out),
+                                    args=(full_in, out_text),
                                     daemon=True
                                 ).start()
+
+                            out_text = ""
+                            in_text = ""
+                            input_turn_noted = False
+                            input_transcription_seen = False
+                            input_transcription_accepted = False
+                            input_transcription_rejected = False
+                            output_transcription_rejected = False
 
                     if response.tool_call:
                         fn_responses = []
@@ -861,26 +1174,54 @@ Address the user as Sir when appropriate.
 
     async def _play_audio(self):
         print("[JARVIS] 🔊 Play started")
-        loop = asyncio.get_event_loop()
-
         stream = sd.RawOutputStream(
             samplerate=RECEIVE_SAMPLE_RATE,
             channels=CHANNELS,
             dtype="int16",
             blocksize=CHUNK_SIZE,
         )
-        stream.start()
+        pending = bytearray()
+        pending_generation = None
         try:
+            stream.start()
             while True:
-                chunk = await self.audio_in_queue.get()
-                await asyncio.to_thread(stream.write, chunk)
+                generation, item = await self.audio_in_queue.get()
+                if generation != self._audio_generation:
+                    pending.clear()
+                    pending_generation = None
+                    continue
+                if item is _PLAYBACK_INTERRUPTED:
+                    pending.clear()
+                    pending_generation = None
+                    self.set_speaking(False)
+                    continue
+                if item is _PLAYBACK_TURN_END:
+                    if pending:
+                        chunk = bytes(pending)
+                        pending.clear()
+                        await asyncio.to_thread(stream.write, chunk)
+                    if generation == self._audio_generation:
+                        self.set_speaking(False)
+                    pending_generation = None
+                    continue
+
+                if pending_generation != generation:
+                    pending.clear()
+                    pending_generation = generation
+                pending.extend(item)
+                if len(pending) >= PLAYBACK_BATCH_BYTES:
+                    chunk = bytes(pending)
+                    pending.clear()
+                    await asyncio.to_thread(stream.write, chunk)
         except Exception as e:
             print(f"[JARVIS] ❌ Play: {e}")
             raise
         finally:
             self.set_speaking(False)
-            stream.stop()
-            stream.close()
+            try:
+                stream.stop()
+            finally:
+                stream.close()
 
     async def run(self):
         client = genai.Client(
@@ -888,7 +1229,9 @@ Address the user as Sir when appropriate.
             http_options={"api_version": "v1beta"}
         )
 
+        reconnect_delay = 3.0
         while True:
+            connection_started = time.monotonic()
             try:
                 print("[JARVIS] 🔌 Connecting...")
                 self.ui.set_state("THINKING")
@@ -900,8 +1243,9 @@ Address the user as Sir when appropriate.
                 ):
                     self.session        = session
                     self._loop          = asyncio.get_event_loop()
-                    self.audio_in_queue = asyncio.Queue()
-                    self.out_queue      = asyncio.Queue(maxsize=10)
+                    self.audio_in_queue = asyncio.Queue(maxsize=PLAYBACK_QUEUE_SIZE)
+                    self.out_queue      = asyncio.Queue(maxsize=INPUT_QUEUE_SIZE)
+                    self._input_audio_drops = 0
 
                     print("[JARVIS] ✅ Connected.")
                     self.ui.set_state("LISTENING")
@@ -911,15 +1255,25 @@ Address the user as Sir when appropriate.
                     tg.create_task(self._listen_audio())
                     tg.create_task(self._receive_audio())
                     tg.create_task(self._play_audio())
-                    
+            except asyncio.CancelledError:
+                raise
             except Exception as e:
                 print(f"[JARVIS] ⚠️ {e}")
                 traceback.print_exc()
+            finally:
+                self.session = None
+                self._loop = None
+                self.audio_in_queue = None
+                self.out_queue = None
+                self._audio_generation += 1
+                self.set_speaking(False)
 
-            self.set_speaking(False)
+            if time.monotonic() - connection_started >= 30:
+                reconnect_delay = 3.0
             self.ui.set_state("THINKING")
-            print("[JARVIS] 🔄 Reconnecting in 3s...")
-            await asyncio.sleep(3)
+            print(f"[JARVIS] 🔄 Reconnecting in {reconnect_delay:g}s...")
+            await asyncio.sleep(reconnect_delay)
+            reconnect_delay = min(reconnect_delay * 2, 30.0)
 
 def main():
     ui = JarvisUI("face.png")

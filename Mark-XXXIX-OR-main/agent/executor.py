@@ -108,10 +108,13 @@ def _run_generated_code(description: str, speak: Callable | None = None) -> str:
         raise RuntimeError(f"Generated code failed: {e}")
 
 def _inject_context(params: dict, tool: str, step_results: dict, goal: str = "") -> dict:
-    if not step_results:
+    params = dict(params)
+    if tool == "computer_control" and params.get("action") == "draw_object":
+        params["description"] = goal or params.get("description", "")
         return params
 
-    params = dict(params)
+    if not step_results:
+        return params
 
     if tool == "file_controller" and params.get("action") in ("write", "create_file"):
         content = params.get("content", "")
@@ -259,13 +262,19 @@ def _validate_tool_result(tool: str, parameters: dict, result: str) -> str:
     lowered = result.strip().casefold()
     if lowered.startswith("confirmation required"):
         raise ConfirmationRequired(result)
+    if tool == "computer_control" and parameters.get("action") == "draw_object":
+        if lowered.startswith("drew and verified "):
+            return result
+        raise RuntimeError(result)
 
     failure_starts = {
         "open_app": ("i could not", "failed to open", "could not open"),
         "computer_control": (
             "computer_control ", "element not found", "not_found",
             "window not found", "could not ", "paint launched, but",
-            "paint's visible canvas", "paint robot drawing failed", "draw point",
+            "paint's visible canvas", "paint robot drawing failed",
+            "paint spacecraft drawing failed", "paint spacecraft drawing is currently",
+            "paint launch was reported", "draw point",
         ),
         "file_controller": (
             "could not ", "not found:", "folder not found", "path not found",
@@ -353,6 +362,11 @@ class AgentExecutor:
                     except Exception as e:
                         error_msg = str(e)
                         print(f"[Executor] ❌ Step {step_num} attempt {attempt} failed: {error_msg}")
+                        if tool == "computer_control" and params.get("action") == "draw_object":
+                            message = f"Drawing failed: {error_msg}"
+                            if speak:
+                                speak(message)
+                            return message
 
                         recovery = analyze_error(step, error_msg, attempt=attempt)
                         decision = recovery["decision"]
@@ -409,6 +423,19 @@ class AgentExecutor:
                     break
 
             if success:
+                drawing_step = next(
+                    (
+                        step for step in completed_steps
+                        if step.get("tool") == "computer_control"
+                        and step.get("parameters", {}).get("action") == "draw_object"
+                    ),
+                    None,
+                )
+                if drawing_step:
+                    result = step_results[drawing_step.get("step", "?")]
+                    if speak:
+                        speak(result)
+                    return result
                 return self._summarize(goal, completed_steps, speak)
 
             if replan_attempts >= self.MAX_REPLAN_ATTEMPTS:

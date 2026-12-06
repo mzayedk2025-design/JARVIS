@@ -26,7 +26,12 @@ ABSOLUTE RULES:
 - Execute every step sequentially; do not combine UI actions into simultaneous calls.
 - For important desktop actions, use computer_control observe or screen_click to check the live screen.
 - Use open_app for launching applications, then computer_control for keyboard, mouse, and visual actions.
-- For Paint robot drawing, use computer_control draw_robot after opening Paint.
+- For any natural-language Paint drawing request, use computer_control action draw_object and pass
+  the exact subject from the latest user request in description. It plans reusable lines, shapes,
+  curves, and colors, then verifies actual canvas changes. Do not use agent_task or stale examples
+  for Paint drawings.
+- If an active Paint drawing exists, route follow-up edits through draw_object with the exact latest
+  modification request. Keep the existing drawing context and produce only the requested new strokes.
 - Ask for user confirmation before sending messages, deleting files, or overwriting existing files.
 - Never pass confirmation parameters until the user explicitly confirms in a separate turn.
 - Max 8 steps. Use the minimum steps needed.
@@ -75,7 +80,7 @@ computer_settings
   value: string (optional)
 
 computer_control
-  action: "type" | "smart_type" | "click" | "double_click" | "right_click" | "hotkey" | "press" | "scroll" | "move" | "drag" | "draw_path" | "paste" | "screenshot" | "observe" | "active_window" | "maximize_window" | "focus_window" | "screen_find" | "screen_click" | "draw_robot" (required)
+  action: "type" | "smart_type" | "click" | "double_click" | "right_click" | "hotkey" | "press" | "scroll" | "move" | "drag" | "draw_path" | "draw_object" | "paste" | "screenshot" | "observe" | "active_window" | "maximize_window" | "focus_window" | "screen_find" | "screen_click" (required)
   text: string (for type/paste; Unicode and multiline text supported)
   x, y: int (for click)
   keys: string (for hotkey, e.g. "ctrl+c")
@@ -86,7 +91,10 @@ computer_control
   points: list of {x, y} coordinates (for draw_path)
 
 Desktop UI task patterns:
-- Paint robot: open_app(Paint) → computer_control(draw_robot); the drawing action maximizes Paint and detects the canvas before drawing.
+- Paint drawing: computer_control(action="draw_object", description="<requested subject>"); the action
+  opens or focuses Paint, creates an object-neutral plan, draws it, and verifies visible changes.
+- Paint edit: computer_control(action="draw_object", description="<latest modification>"); preserve
+  the current session and apply only the requested incremental change.
 - Typing into an app: open_app(app) → wait → observe/active_window → computer_control(type, text).
 - For interface-dependent steps, observe the screen and use screen_click instead of guessing coordinates.
 - For browser searches, prefer browser_control rather than typing blindly into a browser window.
@@ -163,12 +171,10 @@ Steps:
 
 game_updater | action: update, platform: steam
 
-Goal: "Open Paint and draw a robot"
+Goal: "Draw the object the user just requested in Paint"
 Steps:
 
-open_app | app_name: "Paint"
-computer_control | action: draw_robot
-computer_control | action: observe, description: "Confirm the robot drawing is visible in Paint"
+computer_control | action: draw_object, description: "<exact latest user request>"
 
 Goal: "Send John a message on WhatsApp saying there is a meeting tomorrow"
 Steps:
