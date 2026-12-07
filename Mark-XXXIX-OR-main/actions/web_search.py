@@ -1,43 +1,4 @@
-#web_search.py
-import json
-import sys
-from pathlib import Path
-
-def _get_base_dir() -> Path:
-    if getattr(sys, "frozen", False):
-        return Path(sys.executable).parent
-    return Path(__file__).resolve().parent.parent
-
-
-BASE_DIR        = _get_base_dir()
-API_CONFIG_PATH = BASE_DIR / "config" / "api_keys.json"
-
-
-def _get_api_key() -> str:
-    with open(API_CONFIG_PATH, "r", encoding="utf-8") as f:
-        return json.load(f)["gemini_api_key"]
-
-
-def _gemini_search(query: str) -> str:
-    from google import genai
-
-    client   = genai.Client(api_key=_get_api_key())
-    response = client.models.generate_content(
-        model="gemini-2.5-flash",
-        contents=query,
-        config={"tools": [{"google_search": {}}]},
-    )
-
-    text = ""
-    for part in response.candidates[0].content.parts:
-        if hasattr(part, "text") and part.text:
-            text += part.text
-
-    text = text.strip()
-    if not text:
-        raise ValueError("Gemini returned an empty response.")
-    return text
-
+# web_search.py
 
 def _ddg_search(query: str, max_results: int = 6) -> list[dict]:
     try:
@@ -69,29 +30,29 @@ def _format_ddg(query: str, results: list[dict]) -> str:
     return "\n".join(lines).strip()
 
 def _compare(items: list[str], aspect: str) -> str:
-    query = (
-        f"Compare {', '.join(items)} in terms of {aspect}. "
-        "Give specific facts and data."
-    )
-    try:
-        return _gemini_search(query)
-    except Exception as e:
-        print(f"[WebSearch] ⚠️ Gemini compare failed: {e} — falling back to DDG")
-
-    # DDG fallback: fetch results per item and merge
     all_results: dict[str, list] = {}
+    failures = []
     for item in items:
         try:
             all_results[item] = _ddg_search(f"{item} {aspect}", max_results=3)
-        except Exception:
+        except Exception as exc:
             all_results[item] = []
+            failures.append(f"{item}: {exc}")
 
-    lines = [f"Comparison — {aspect.upper()}", "─" * 40]
+    lines = [f"Search sources for comparison — {aspect.upper()}"]
     for item in items:
-        lines.append(f"\n▸ {item}")
-        for r in all_results.get(item, [])[:2]:
-            if r.get("snippet"):
-                lines.append(f"  • {r['snippet']}")
+        lines.append(f"\n{item}:")
+        for result in all_results.get(item, []):
+            if result.get("title"):
+                lines.append(f"- {result['title']}")
+            if result.get("snippet"):
+                lines.append(f"  {result['snippet']}")
+            if result.get("url"):
+                lines.append(f"  {result['url']}")
+        if not all_results.get(item):
+            lines.append("  No search results were returned.")
+    if failures:
+        lines.append("\nSearch provider errors: " + "; ".join(failures))
     return "\n".join(lines)
 
 def web_search(
@@ -116,22 +77,13 @@ def web_search(
         player.write_log(f"[Search] {query or ', '.join(items)}")
 
     print(f"[WebSearch] 🔍 Query: {query!r}  Mode: {mode}")
-# replace: result = _gemini_search(query) block with:
+    if mode == "compare" and items:
+        return _compare(items, aspect)
+
     try:
-        from or_client import client
-        result = client.chat(
-            query,
-            system="You are a web search assistant. Answer factually and concisely."
-        )
-        print("[WebSearch] ✅ OpenRouter OK.")
-        return result
-    except Exception as e:
-        print(f"[WebSearch] ⚠️ OpenRouter failed ({e}) — trying DDG...")
         results = _ddg_search(query)
-        result  = _format_ddg(query, results)
-        print(f"[WebSearch] ✅ DDG: {len(results)} result(s).")
-        return result
-    
-    except Exception as e:
-        print(f"[WebSearch] ❌ All backends failed: {e}")
-        return f"Search failed, sir: {e}"
+    except Exception as exc:
+        print(f"[WebSearch] Search provider failed: {type(exc).__name__}: {exc}")
+        return f"Search failed because the search provider was unavailable: {exc}"
+    print(f"[WebSearch] ✅ DDG: {len(results)} result(s); no AI search request made.")
+    return _format_ddg(query, results)

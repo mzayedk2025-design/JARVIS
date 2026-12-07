@@ -6,6 +6,7 @@ from unittest.mock import patch
 from main import (
     JarvisLive,
     PLAYBACK_BATCH_BYTES,
+    STARTUP_GREETING,
     _PLAYBACK_INTERRUPTED,
     _PLAYBACK_TURN_END,
 )
@@ -43,9 +44,13 @@ class LiveAudioPlaybackTests(unittest.IsolatedAsyncioTestCase):
             def close(self):
                 pass
 
-        jarvis = JarvisLive(SimpleNamespace())
+        logs = []
+        jarvis = JarvisLive(SimpleNamespace(write_log=logs.append))
         jarvis.audio_in_queue = asyncio.Queue()
         jarvis._audio_generation = 0
+        jarvis._startup_greeting_in_progress = True
+        jarvis._startup_greeting_log_pending = True
+        jarvis._startup_greeting_audio_received = True
         states = []
         stream_holder = []
 
@@ -73,12 +78,88 @@ class LiveAudioPlaybackTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(stream_holder[0].writes, [b"a" * (PLAYBACK_BATCH_BYTES // 2) + b"b" * (PLAYBACK_BATCH_BYTES // 2)])
         self.assertIn(False, states)
+        self.assertFalse(jarvis._startup_greeting_in_progress)
+        self.assertEqual(logs, [f"Jarvis: {STARTUP_GREETING}"])
+
+    async def test_greeting_waits_for_both_audio_streams_and_is_sent_only_once(self):
+        class FakeSession:
+            def __init__(self):
+                self.sent = []
+
+            async def send_client_content(self, **kwargs):
+                self.sent.append(kwargs)
+
+        ui = SimpleNamespace(
+            muted=False,
+            set_state=lambda state: None,
+            write_log=lambda text: None,
+        )
+        jarvis = JarvisLive(ui)
+        jarvis.session = FakeSession()
+        jarvis._microphone_ready = asyncio.Event()
+        jarvis._playback_ready = asyncio.Event()
+
+        ready = asyncio.create_task(jarvis._wait_for_audio_ready())
+        await asyncio.sleep(0)
+        self.assertFalse(ready.done())
+        jarvis._microphone_ready.set()
+        await asyncio.sleep(0)
+        self.assertFalse(ready.done())
+        jarvis._playback_ready.set()
+        await ready
+
+        self.assertTrue(await jarvis._send_startup_greeting())
+        self.assertFalse(await jarvis._send_startup_greeting())
+        self.assertEqual(len(jarvis.session.sent), 1)
+        self.assertIn(STARTUP_GREETING, jarvis.session.sent[0]["turns"]["parts"][0]["text"])
+        self.assertTrue(jarvis._startup_greeting_in_progress)
 
     async def _wait_for_turn_end(self, jarvis, states):
         while jarvis.audio_in_queue.qsize() or not states:
             await asyncio.sleep(0)
         while states[-1] is not False:
             await asyncio.sleep(0)
+
+    async def test_missing_startup_audio_reports_failure_instead_of_greeting(self):
+        class FakeOutputStream:
+            def __init__(self, **kwargs):
+                pass
+
+            def start(self):
+                pass
+
+            def stop(self):
+                pass
+
+            def close(self):
+                pass
+
+        logs = []
+        jarvis = JarvisLive(SimpleNamespace(
+            muted=False,
+            set_state=lambda state: None,
+            write_log=logs.append,
+        ))
+        jarvis.audio_in_queue = asyncio.Queue()
+        jarvis._audio_generation = 0
+        jarvis._startup_greeting_in_progress = True
+        jarvis._startup_greeting_log_pending = True
+        jarvis.audio_in_queue.put_nowait((0, _PLAYBACK_TURN_END))
+
+        with patch("main.sd.RawOutputStream", FakeOutputStream):
+            task = asyncio.create_task(jarvis._play_audio())
+            for _ in range(20):
+                if logs:
+                    break
+                await asyncio.sleep(0)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+
+        self.assertEqual(
+            logs,
+            ["ERR: Startup greeting completed without audio output."],
+        )
 
     async def test_interruption_discards_queued_stale_output(self):
         class FakeSession:

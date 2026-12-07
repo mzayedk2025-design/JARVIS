@@ -3,6 +3,7 @@ import io
 import copy
 import json
 import math
+import os
 import re
 import string
 import subprocess
@@ -430,13 +431,144 @@ def _observe_screen(question: str = "Describe the current desktop and active app
 def _paint_window():
     try:
         import pygetwindow
+        import win32gui
         windows = [
             window for window in pygetwindow.getAllWindows()
             if window.title and "paint" in window.title.casefold()
+            and getattr(window, "_hWnd", 0)
+            and win32gui.IsWindow(window._hWnd)
+            and win32gui.IsWindowVisible(window._hWnd)
         ]
         return windows[0] if windows else None
-    except ImportError:
+    except (ImportError, OSError):
         return None
+
+
+def _activate_paint_window(window) -> str | None:
+    hwnd = getattr(window, "_hWnd", 0)
+    if not hwnd:
+        return "Paint window has no valid native HWND."
+
+    try:
+        import win32api
+        import win32con
+        import win32gui
+        import win32process
+    except ImportError as exc:
+        return f"Windows foreground APIs are unavailable: {exc}"
+
+    try:
+        if not win32gui.IsWindow(hwnd) or not win32gui.IsWindowVisible(hwnd):
+            return f"Paint HWND {hwnd} is invalid or not visible."
+        title = win32gui.GetWindowText(hwnd).strip()
+        if "paint" not in title.casefold():
+            return f"HWND {hwnd} is not a Paint window (title: {title or 'empty'})."
+        target_thread_id, process_id = win32process.GetWindowThreadProcessId(hwnd)
+        if not process_id:
+            return f"Paint HWND {hwnd} has no owning process."
+        try:
+            import psutil
+        except ImportError:
+            process_name = "unavailable"
+        else:
+            try:
+                process_name = psutil.Process(process_id).name().casefold()
+            except psutil.Error as exc:
+                return f"Could not verify the Paint process for HWND {hwnd}: {exc}"
+            normalized_name = re.sub(r"[^a-z0-9]", "", process_name)
+            if normalized_name and not any(
+                name in normalized_name
+                for name in ("mspaint", "microsoftpaint")
+            ):
+                return (
+                    f"Paint HWND {hwnd} belongs to unexpected process "
+                    f"{process_name!r} (PID {process_id})."
+                )
+
+        if win32gui.IsIconic(hwnd):
+            win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+        win32gui.ShowWindow(hwnd, win32con.SW_MAXIMIZE)
+        win32gui.BringWindowToTop(hwnd)
+
+        foreground = win32gui.GetForegroundWindow()
+        foreground_thread_id = (
+            win32process.GetWindowThreadProcessId(foreground)[0]
+            if foreground and win32gui.IsWindow(foreground)
+            else 0
+        )
+        current_thread_id = win32api.GetCurrentThreadId()
+        attached_threads = []
+        try:
+            for thread_id in {foreground_thread_id, target_thread_id}:
+                if thread_id and thread_id != current_thread_id:
+                    win32process.AttachThreadInput(
+                        current_thread_id,
+                        thread_id,
+                        True,
+                    )
+                    attached_threads.append(thread_id)
+            win32gui.SetForegroundWindow(hwnd)
+            win32gui.BringWindowToTop(hwnd)
+        except Exception as exc:
+            focus_error = f"{type(exc).__name__}: {exc}"
+        else:
+            focus_error = ""
+        finally:
+            for thread_id in reversed(attached_threads):
+                try:
+                    win32process.AttachThreadInput(
+                        current_thread_id,
+                        thread_id,
+                        False,
+                    )
+                except Exception:
+                    pass
+
+        def is_paint_foreground() -> bool:
+            current = win32gui.GetForegroundWindow()
+            if current == hwnd:
+                return True
+            if not current or not win32gui.IsWindow(current):
+                return False
+            try:
+                return win32gui.GetAncestor(
+                    current, win32con.GA_ROOT
+                ) == hwnd
+            except Exception:
+                return False
+
+        deadline = time.monotonic() + 2.5
+        fallback_attempted = False
+        while time.monotonic() < deadline:
+            if is_paint_foreground():
+                return None
+            if not fallback_attempted:
+                fallback_attempted = True
+                try:
+                    from pywinauto import Desktop
+                    Desktop(backend="uia").window(handle=hwnd).set_focus()
+                except Exception as exc:
+                    focus_error = (
+                        f"{focus_error}; pywinauto set_focus failed: {exc}"
+                    ).strip("; ")
+            time.sleep(0.1)
+
+        active = win32gui.GetForegroundWindow()
+        active_title = win32gui.GetWindowText(active).strip() if active else ""
+        active_pid = 0
+        if active and win32gui.IsWindow(active):
+            active_pid = win32process.GetWindowThreadProcessId(active)[1]
+        detail = f"SetForegroundWindow did not activate Paint HWND {hwnd}."
+        detail += f" Paint PID: {process_id} ({process_name});"
+        detail += f" foreground HWND: {active}, PID: {active_pid}, title: {active_title!r}."
+        if focus_error:
+            detail += f" Activation error: {focus_error}"
+        return detail
+    except Exception as exc:
+        return (
+            f"Paint foreground activation failed for HWND {hwnd}: "
+            f"{type(exc).__name__}: {exc}"
+        )
 
 
 def _find_paint_canvas() -> tuple[int, int, int, int] | None:
@@ -550,7 +682,8 @@ def is_drawing_modification(text: str, has_session: bool = False) -> bool:
         return False
     return bool(re.search(
         r"\b(?:add|include|insert|put|place|change|recolor|recolour|color|colour|"
-        r"make|enlarge|shrink|resize|move|remove|erase|undo|clear|extend|adjust|modify)\b",
+        r"make|enlarge|shrink|resize|reposition|move|remove|delete|erase|undo|clear|"
+        r"extend|adjust|modify)\b",
         text,
         re.IGNORECASE,
     ))
@@ -710,25 +843,9 @@ def _prepare_paint_canvas() -> tuple[tuple[int, int, int, int] | None, str | Non
     if not window:
         return None, "Paint launched, but its window could not be located."
 
-    try:
-        if getattr(window, "isMinimized", False):
-            window.restore()
-        window.activate()
-        window.maximize()
-    except Exception as e:
-        return None, f"Could not bring Paint to the foreground: {e}"
-
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline:
-        if "paint" in _active_window_title().casefold():
-            break
-        try:
-            window.activate()
-        except Exception:
-            pass
-        time.sleep(0.25)
-    else:
-        return None, f"Could not focus Paint; active window is {_active_window_title()}."
+    focus_error = _activate_paint_window(window)
+    if focus_error:
+        return None, f"Could not bring Paint to the foreground: {focus_error}"
 
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline:
@@ -1017,110 +1134,199 @@ text, fills, explanations, or markdown."""
     )
 
 
-def _fallback_modification_plan(
-    description: str,
-    drawing_session: dict,
-) -> tuple[str, dict] | None:
-    lowered = description.casefold()
+_FALLBACK_COMPONENTS = {
+    "headlight": ("headlight", "headlights"),
+    "window": ("window", "windows"),
+    "wheel": ("wheel", "wheels"),
+    "road": ("road", "street"),
+    "tree": ("tree", "trees", "oak", "pine"),
+    "cloud": ("cloud", "clouds"),
+    "door": ("door", "doors"),
+    "detail": ("detail", "details", "accent", "accents"),
+    "body": ("body",),
+    "car": ("car", "automobile", "vehicle"),
+    "house": ("house", "home", "cottage"),
+    "building": ("building", "buildings", "tower", "skyscraper"),
+    "robot": ("robot", "android"),
+    "spaceship": ("spaceship", "spacecraft", "rocket"),
+    "landscape": ("landscape", "mountain", "mountains"),
+    "face": ("face", "portrait", "person", "human"),
+}
+_FALLBACK_MAIN_COMPONENTS = {
+    "car", "house", "building", "robot", "spaceship", "landscape", "tree", "road", "face",
+}
 
+
+def _fallback_direct_component(text: str) -> str:
+    lowered = text.casefold()
+    target_match = re.search(
+        r"\b(?:add|include|insert|put|place|remove|delete|erase|move|reposition|"
+        r"resize|enlarge|shrink|change|recolor|recolour|make)\s+"
+        r"(?:(?:a few|some|more|the|a|an|this|that|added)\s+)?(.+?)"
+        r"(?:\s+(?:to|onto|on|under|underneath|beside|next to|around|behind|"
+        r"above|below|near|between|left|right|up|down|bigger|larger|smaller|"
+        r"color|colour)\b|[.!?]|$)",
+        lowered,
+    )
+    target = target_match.group(1) if target_match else lowered
+    for key, aliases in _FALLBACK_COMPONENTS.items():
+        if any(re.search(rf"\b{re.escape(alias)}\b", target) for alias in aliases):
+            return key
+    return ""
+
+
+def _fallback_component_key(text: str, drawing_session: dict) -> str:
+    lowered = text.casefold()
+    direct_component = _fallback_direct_component(lowered)
+    if direct_component:
+        return direct_component
+    target = lowered
+    for key, aliases in _FALLBACK_COMPONENTS.items():
+        if any(re.search(rf"\b{re.escape(alias)}\b", target) for alias in aliases):
+            return key
+    subject = str(drawing_session.get("subject", "")).casefold()
+    for key, aliases in _FALLBACK_COMPONENTS.items():
+        if any(re.search(rf"\b{re.escape(alias)}\b", subject) for alias in aliases):
+            return key
+    return ""
+
+
+def _fallback_modification_kind(request: str) -> str:
+    lowered = request.casefold()
+    if re.search(
+        r"\b(?:change|recolor|recolour)\b|"
+        r"\bmake\b.*\b(?:color|colour|black|blue|brown|gray|green|orange|purple|red|white|yellow)\b",
+        lowered,
+    ):
+        return "color"
+    if re.search(r"\b(?:remove|delete|erase)\b", lowered):
+        return "remove"
+    if re.search(
+        r"\b(?:move|reposition|resize|enlarge|shrink)\b|"
+        r"\bmake\b.*\b(?:bigger|larger|smaller)\b",
+        lowered,
+    ):
+        return "transform"
+    if re.search(r"\b(?:add|include|insert|put|place)\b", lowered):
+        return "add"
+    return "other"
+
+
+def _fallback_component_operations(
+    drawing_session: dict,
+    component: str,
+    purpose: str,
+) -> list[dict]:
+    all_operations = drawing_session.get("operations", [])
+    modifications = drawing_session.get("modifications", [])
+    modification_operation_count = sum(
+        max(0, int(modification.get("operation_count", 0)))
+        for modification in modifications
+    )
+    base_count = max(0, len(all_operations) - modification_operation_count)
+    subject = str(drawing_session.get("subject", "")).casefold()
+    aliases = _FALLBACK_COMPONENTS.get(component, (component,))
+
+    offset = base_count
+    matching_records = []
+    for modification in modifications:
+        count = max(0, int(modification.get("operation_count", 0)))
+        request = str(modification.get("request", ""))
+        request_component = _fallback_direct_component(request)
+        if request_component == component:
+            matching_records.append({
+                "index": offset,
+                "kind": _fallback_modification_kind(request),
+                "operations": all_operations[offset:offset + count],
+            })
+        offset += count
+
+    subject_matches = component in _FALLBACK_MAIN_COMPONENTS and any(
+        re.search(rf"\b{re.escape(alias)}\b", subject)
+        for alias in aliases
+    )
+    if component not in _FALLBACK_MAIN_COMPONENTS:
+        if matching_records:
+            return [
+                copy.deepcopy(item)
+                for item in matching_records[-1]["operations"]
+                if item.get("color") != "white"
+            ]
+        return []
+
+    baselines = [
+        record for record in matching_records
+        if record["kind"] in {"add", "transform"}
+    ]
+    baseline = baselines[-1] if baselines else None
+    color_records = [
+        record for record in matching_records
+        if record["kind"] == "color"
+        and (baseline is None or record["index"] > baseline["index"])
+    ]
+
+    if purpose == "color":
+        if color_records:
+            selected = color_records[-1]["operations"]
+        elif baseline:
+            selected = baseline["operations"]
+        elif subject_matches:
+            selected = all_operations[:base_count]
+        else:
+            selected = []
+        return [
+            copy.deepcopy(item)
+            for item in selected
+            if item.get("color") != "white"
+        ]
+
+    if baseline:
+        selected = [
+            copy.deepcopy(item)
+            for item in baseline["operations"]
+            if item.get("color") != "white"
+        ]
+    elif subject_matches:
+        selected = [
+            copy.deepcopy(item)
+            for item in all_operations[:base_count]
+            if item.get("color") != "white"
+        ]
+    else:
+        selected = []
+    for record in color_records:
+        selected.extend(
+            copy.deepcopy(item)
+            for item in record["operations"]
+            if item.get("color") != "white"
+        )
+    return selected
+
+
+def _fallback_feature_operations(component: str) -> list[dict]:
     def operation(kind: str, points: list[list[float]], color: str = "black") -> dict:
         return {"type": kind, "points": points, "color": color}
 
-    color_match = re.search(
-        r"\b(?:to|into)\s+(black|blue|brown|gray|green|orange|purple|red|white|yellow)\b",
-        lowered,
-    )
-    if not color_match:
-        color_match = re.search(
-            r"\b(?:make|recolor|recolour)\s+(?:the\s+)?(?:.+?)\s+"
-            r"(black|blue|brown|gray|green|orange|purple|red|white|yellow)\b",
-            lowered,
-        )
-    if color_match and re.search(r"\b(?:change|recolor|recolour|make)\b", lowered):
-        desired_color = color_match.group(1)
-        target_match = re.search(
-            r"\b(?:change|recolor|recolour|make)\s+(?:the\s+)?(.+?)\s+"
-            r"(?:color|colour)\b|"
-            r"\bmake\s+(?:the\s+)?(.+?)\s+(?:black|blue|brown|gray|green|orange|"
-            r"purple|red|white|yellow)\b",
-            lowered,
-        )
-        target_text = next(
-            (group for group in (target_match.groups() if target_match else ()) if group),
-            "",
-        )
-        component = next(
-            (
-                word for word in (
-                    "window", "headlight", "wheel", "road", "tree", "cloud",
-                    "door", "body", "car", "house", "robot", "spaceship",
-                )
-                if word in target_text
-            ),
-            "",
-        )
-        all_operations = drawing_session.get("operations", [])
-        modifications = drawing_session.get("modifications", [])
-        modification_operation_count = sum(
-            max(0, int(modification.get("operation_count", 0)))
-            for modification in modifications
-        )
-        base_operation_count = max(0, len(all_operations) - modification_operation_count)
-        selected = []
-        if component and component not in {"car", "house", "robot", "spaceship", "body"}:
-            offset = base_operation_count
-            for modification in modifications:
-                count = max(0, int(modification.get("operation_count", 0)))
-                if component in str(modification.get("request", "")).casefold():
-                    selected = all_operations[offset:offset + count]
-                offset += count
-        candidates = selected or all_operations[:base_operation_count] or all_operations
-        candidates = [
-            item for item in candidates
-            if isinstance(item, dict) and item.get("color") != "white"
-        ]
-        if candidates:
-            if not selected:
-                def geometry_area(item: dict) -> float:
-                    points = item.get("points", [])
-                    if not points:
-                        return 0
-                    xs = [float(point[0]) for point in points]
-                    ys = [float(point[1]) for point in points]
-                    width = max(xs) - min(xs)
-                    height = max(ys) - min(ys)
-                    return width * height + (width + height) * 0.001
-
-                candidates = [max(candidates, key=geometry_area)]
-            changed = []
-            for item in candidates[:8]:
-                erase = copy.deepcopy(item)
-                erase["color"] = "white"
-                repaint = copy.deepcopy(item)
-                repaint["color"] = desired_color
-                changed.extend((erase, repaint))
-            return "color adjustment", {"operations": changed}
-
-    operations = []
-    if re.search(r"\bwindows?\b", lowered):
-        operations.extend([
+    if component == "window":
+        return [
             operation("rectangle", [[0.38, 0.43], [0.48, 0.54]], "blue"),
             operation("rectangle", [[0.52, 0.43], [0.62, 0.54]], "blue"),
             operation("line", [[0.43, 0.43], [0.43, 0.54]]),
             operation("line", [[0.57, 0.43], [0.57, 0.54]]),
-        ])
-    if re.search(r"\bheadlights?\b", lowered):
-        operations.extend([
+        ]
+    if component == "headlight":
+        return [
             operation("ellipse", [[0.16, 0.57], [0.22, 0.63]], "yellow"),
             operation("ellipse", [[0.78, 0.57], [0.84, 0.63]], "yellow"),
-        ])
-    if re.search(r"\broad\b", lowered):
-        operations.extend([
+        ]
+    if component == "road":
+        return [
             operation("polygon", [[0.08, 0.79], [0.92, 0.79], [0.83, 0.96], [0.17, 0.96]], "gray"),
             operation("line", [[0.47, 0.81], [0.45, 0.86]], "yellow"),
             operation("line", [[0.53, 0.89], [0.51, 0.94]], "yellow"),
-        ])
-    if re.search(r"\btrees?\b", lowered):
+        ]
+    if component == "tree":
+        operations = []
         for center_x in (0.18, 0.82):
             operations.extend([
                 operation(
@@ -1134,19 +1340,231 @@ def _fallback_modification_plan(
                     "green",
                 ),
             ])
-    if re.search(r"\bclouds?\b", lowered):
-        operations.extend([
+        return operations
+    if component == "cloud":
+        return [
             operation("ellipse", [[0.18, 0.16], [0.36, 0.26]], "blue"),
             operation("ellipse", [[0.27, 0.12], [0.45, 0.25]], "blue"),
             operation("ellipse", [[0.36, 0.16], [0.52, 0.26]], "blue"),
-        ])
-    if re.search(r"\bwheels?\b", lowered):
-        operations.extend([
+        ]
+    if component == "wheel":
+        return [
             operation("ellipse", [[0.22, 0.60], [0.38, 0.76]], "black"),
             operation("ellipse", [[0.62, 0.60], [0.78, 0.76]], "black"),
-        ])
-    if re.search(r"\bsun\b", lowered):
-        operations.append(operation("ellipse", [[0.77, 0.12], [0.91, 0.26]], "yellow"))
+        ]
+    if component == "sun":
+        return [operation("ellipse", [[0.77, 0.12], [0.91, 0.26]], "yellow")]
+    if component == "door":
+        return [operation("rectangle", [[0.45, 0.58], [0.55, 0.78]], "brown")]
+    if component == "detail":
+        return [
+            operation("line", [[0.42, 0.50], [0.58, 0.50]], "blue"),
+            operation("line", [[0.46, 0.54], [0.54, 0.54]], "red"),
+            operation("ellipse", [[0.48, 0.43], [0.52, 0.47]], "yellow"),
+        ]
+    return []
+
+
+def _fallback_transform_operations(
+    operations: list[dict],
+    scale: float = 1.0,
+    dx: float = 0.0,
+    dy: float = 0.0,
+) -> list[dict]:
+    points = [
+        point
+        for operation in operations
+        for point in operation.get("points", [])
+    ]
+    if not points:
+        return []
+    xs = [float(point[0]) for point in points]
+    ys = [float(point[1]) for point in points]
+    min_x, max_x = min(xs), max(xs)
+    min_y, max_y = min(ys), max(ys)
+    center_x = (min_x + max_x) / 2
+    center_y = (min_y + max_y) / 2
+    if scale > 1:
+        limits = [scale]
+        if max_x > center_x:
+            limits.append((0.97 - center_x) / (max_x - center_x))
+        if min_x < center_x:
+            limits.append((center_x - 0.03) / (center_x - min_x))
+        if max_y > center_y:
+            limits.append((0.97 - center_y) / (max_y - center_y))
+        if min_y < center_y:
+            limits.append((center_y - 0.03) / (center_y - min_y))
+        scale = max(0.1, min(limits))
+
+    scaled_xs = [center_x + (value - center_x) * scale for value in xs]
+    scaled_ys = [center_y + (value - center_y) * scale for value in ys]
+    min_dx = 0.03 - min(scaled_xs)
+    max_dx = 0.97 - max(scaled_xs)
+    min_dy = 0.03 - min(scaled_ys)
+    max_dy = 0.97 - max(scaled_ys)
+    dx = min(max(dx, min_dx), max_dx)
+    dy = min(max(dy, min_dy), max_dy)
+    transformed = []
+    for operation in operations:
+        changed = copy.deepcopy(operation)
+        changed["points"] = [
+            [
+                center_x + (float(x) - center_x) * scale + dx,
+                center_y + (float(y) - center_y) * scale + dy,
+            ]
+            for x, y in operation["points"]
+        ]
+        transformed.append(changed)
+    return transformed
+
+
+def _fallback_modification_plan(
+    description: str,
+    drawing_session: dict,
+) -> tuple[str, dict] | None:
+    lowered = description.casefold()
+    component = _fallback_component_key(lowered, drawing_session)
+    color_match = re.search(
+        r"\b(?:to|into)\s+(black|blue|brown|gray|green|orange|purple|red|white|yellow)\b",
+        lowered,
+    )
+    if not color_match:
+        color_match = re.search(
+            r"\b(?:make|recolor|recolour)\s+(?:the\s+)?(?:.+?)\s+"
+            r"(black|blue|brown|gray|green|orange|purple|red|white|yellow)\b",
+            lowered,
+        )
+    if color_match and re.search(r"\b(?:change|recolor|recolour|make)\b", lowered):
+        operations = _fallback_component_operations(
+            drawing_session,
+            component,
+            purpose="color",
+        )
+        if not operations and component not in _FALLBACK_MAIN_COMPONENTS:
+            operations = _fallback_feature_operations(component)
+        operations = [item for item in operations if item.get("color") != "white"]
+        if operations:
+            recolored = []
+            for item in operations[:8]:
+                erase = copy.deepcopy(item)
+                erase["color"] = "white"
+                repaint = copy.deepcopy(item)
+                repaint["color"] = color_match.group(1)
+                recolored.extend((erase, repaint))
+            return "color adjustment", {"operations": recolored}
+
+    if re.search(r"\b(?:remove|delete|erase)\b", lowered):
+        operations = _fallback_component_operations(
+            drawing_session,
+            component,
+            purpose="remove",
+        )
+        if not operations:
+            operations = _fallback_feature_operations(component)
+        operations = [item for item in operations if item.get("color") != "white"]
+        if operations:
+            return "object removal", {
+                "operations": [
+                    {**copy.deepcopy(item), "color": "white"}
+                    for item in operations[:40]
+                ]
+            }
+        return None
+
+    moving = re.search(r"\b(?:move|reposition)\b", lowered)
+    resizing = re.search(
+        r"\b(?:resize|enlarge|shrink|make)\b.*\b(?:bigger|larger|smaller|"
+        r"enlarge|shrink)\b|\b(?:enlarge|shrink)\b",
+        lowered,
+    )
+    if moving or resizing:
+        operations = _fallback_component_operations(
+            drawing_session,
+            component,
+            purpose="transform",
+        )
+        if not operations and component not in _FALLBACK_MAIN_COMPONENTS:
+            operations = _fallback_feature_operations(component)
+        operations = [item for item in operations if item.get("color") != "white"]
+        if not operations or len(operations) > 20:
+            return None
+        dx = -0.08 if re.search(r"\b(?:left|leftward)\b", lowered) else (
+            0.08 if re.search(r"\b(?:right|rightward)\b", lowered) else 0.0
+        )
+        dy = -0.08 if re.search(r"\b(?:up|upward|higher)\b", lowered) else (
+            0.08 if re.search(r"\b(?:down|downward|lower)\b", lowered) else 0.0
+        )
+        scale = 1.0
+        if resizing:
+            if re.search(r"\b(?:smaller|shrink)\b", lowered):
+                scale = 0.85
+            elif re.search(r"\b(?:bigger|larger|enlarge)\b", lowered):
+                scale = 1.15
+            else:
+                return None
+        if moving and dx == 0.0 and dy == 0.0 and not resizing:
+            return None
+        transformed = _fallback_transform_operations(operations, scale, dx, dy)
+        return "object transform", {
+            "operations": [
+                *[
+                    {**copy.deepcopy(item), "color": "white"}
+                    for item in operations
+                ],
+                *transformed,
+            ]
+        }
+
+    addition_match = re.search(
+        r"\b(?:add|include|insert|put|place)\s+"
+        r"(?:(?:a few|some|more|the|a|an)\s+)?(.+?)"
+        r"(?:\s+(?:to|onto|on|under|underneath|beside|next to|around|"
+        r"behind|above|below|near|between)\b|[.!?]|$)",
+        lowered,
+    )
+    addition_target = addition_match.group(1) if addition_match else ""
+    operations = []
+    for key, aliases in (
+        ("window", _FALLBACK_COMPONENTS["window"]),
+        ("headlight", _FALLBACK_COMPONENTS["headlight"]),
+        ("road", _FALLBACK_COMPONENTS["road"]),
+        ("tree", _FALLBACK_COMPONENTS["tree"]),
+        ("cloud", _FALLBACK_COMPONENTS["cloud"]),
+        ("wheel", _FALLBACK_COMPONENTS["wheel"]),
+        ("detail", _FALLBACK_COMPONENTS["detail"]),
+        ("sun", ("sun",)),
+        ("door", _FALLBACK_COMPONENTS["door"]),
+    ):
+        if any(
+            re.search(rf"\b{re.escape(alias)}\b", addition_target)
+            for alias in aliases
+        ):
+            operations.extend(_fallback_feature_operations(key))
+
+    if not operations and addition_target:
+        component = _fallback_direct_component(f"add {addition_target}")
+        if component in {
+            "car", "house", "building", "robot", "spaceship", "landscape", "face",
+        }:
+            local_object = _fallback_drawing_plan(f"Draw a {component}.")
+            if local_object:
+                _, plan = local_object
+                source_operations = plan["operations"]
+                points = [
+                    point
+                    for item in source_operations
+                    for point in item["points"]
+                ]
+                center_x = (min(point[0] for point in points) + max(point[0] for point in points)) / 2
+                center_y = (min(point[1] for point in points) + max(point[1] for point in points)) / 2
+                target_x = 0.25 if re.search(r"\bleft\b", lowered) else 0.75
+                target_y = 0.26 if re.search(r"\b(?:above|up|top)\b", lowered) else 0.72
+                operations = _fallback_transform_operations(
+                    source_operations,
+                    scale=0.32,
+                    dx=target_x - center_x,
+                    dy=target_y - center_y,
+                )
 
     if not operations:
         return None
@@ -1219,6 +1637,26 @@ def _fallback_drawing_plan(
             operation("line", [[0.34, 0.84], [0.45, 0.84]], "red"),
             operation("line", [[0.55, 0.84], [0.66, 0.84]], "red"),
         ]
+    elif re.search(r"\b(?:building|tower|skyscraper)\b", subject):
+        name = "building"
+        operations = [
+            operation("rectangle", [[0.31, 0.18], [0.69, 0.86]], "gray"),
+            operation("polyline", [[0.27, 0.18], [0.50, 0.08], [0.73, 0.18]], "brown"),
+            operation("rectangle", [[0.45, 0.68], [0.55, 0.86]], "brown"),
+            operation("line", [[0.20, 0.87], [0.80, 0.87]], "green"),
+        ]
+        for row in (0.28, 0.42, 0.56):
+            for center_x in (0.40, 0.60):
+                operations.append(
+                    operation(
+                        "rectangle",
+                        [[center_x - 0.045, row], [center_x + 0.045, row + 0.08]],
+                        "blue",
+                    )
+                )
+    elif re.search(r"\broad\b", subject):
+        name = "road"
+        operations = _fallback_feature_operations("road")
     elif re.search(r"\b(?:spaceship|spacecraft|rocket)\b", subject):
         name = "spaceship"
         operations = [
@@ -1469,7 +1907,12 @@ def _apply_canvas_command(description: str, player, session, canvas, before) -> 
     return None
 
 
-def _modify_paint_drawing(description: str, player, session: dict) -> str:
+def _modify_paint_drawing(
+    description: str,
+    player,
+    session: dict,
+    save_path: str | None = None,
+) -> str:
     _drawing_status(
         player,
         f"Modification request received for existing {session['subject']}: {description}",
@@ -1508,67 +1951,80 @@ def _modify_paint_drawing(description: str, player, session: dict) -> str:
         if command_result:
             return command_result
 
-        stage = "AI modification-planning request"
-        _drawing_status(
-            player,
-            f"Planner request started for modification: Gemini {DRAWING_PLAN_MODEL} "
-            f"(up to {DRAWING_PLAN_MAX_ATTEMPTS} attempts), then OpenRouter "
-            f"openrouter/free if configured.",
-        )
         fallback_name = None
-        try:
-            raw_plan = _generate_drawing_plan(description, drawing_session=session)
-            planner_provider = raw_plan.get(
-                "_planner_provider",
-                f"Gemini {DRAWING_PLAN_MODEL}",
-            )
-            _drawing_status(
-                player,
-                f"{planner_provider} response received; modification validation started.",
-            )
-            stage = f"{planner_provider} modification-plan validation"
-            operations = _validate_drawing_plan(raw_plan)
-        except Exception as e:
-            stage = getattr(e, "stage", stage)
-            _drawing_status(
-                player,
-                f"{stage} failed: {type(e).__name__}: {e}; trying local geometric fallback.",
-            )
-            print(
-                f"[PaintDrawing] {stage} failed for modification {description!r}: "
-                f"{type(e).__name__}: {e}"
-            )
-            traceback.print_exc()
-            fallback = _fallback_drawing_plan(description, drawing_session=session)
-            if fallback is None:
-                error = f"{type(e).__name__}: {e}"
-                _drawing_status(
-                    player,
-                    f"No local geometric fallback supports this modification; "
-                    f"existing drawing left unchanged ({error}).",
-                )
-                return (
-                    f"Drawing modification failed during {stage} ({error}); "
-                    "no local fallback is available."
-                )
+        fallback = _fallback_drawing_plan(description, drawing_session=session)
+        if fallback:
             fallback_name, raw_plan = fallback
             _drawing_status(
                 player,
-                f"Using local {fallback_name} fallback after AI planner failure.",
+                f"Using local {fallback_name} modification engine; no AI request needed.",
             )
             try:
                 operations = _validate_drawing_plan(raw_plan)
-            except Exception as fallback_error:
+            except Exception as error:
+                _drawing_status(
+                    player, f"Local modification plan validation failed: {error}",
+                )
+                return (
+                    f"Drawing modification failed: local plan was invalid "
+                    f"({type(error).__name__}: {error})."
+                )
+        else:
+            stage = "AI modification-planning request"
+            _drawing_status(
+                player,
+                f"No deterministic modification template matched; requesting one "
+                f"plan from Gemini {DRAWING_PLAN_MODEL}, then OpenRouter if configured.",
+            )
+            try:
+                raw_plan = _generate_drawing_plan(description, drawing_session=session)
+                planner_provider = raw_plan.get(
+                    "_planner_provider",
+                    f"Gemini {DRAWING_PLAN_MODEL}",
+                )
+                stage = f"{planner_provider} modification-plan validation"
+                operations = _validate_drawing_plan(raw_plan)
+            except Exception as e:
+                stage = getattr(e, "stage", stage)
                 _drawing_status(
                     player,
-                    f"Local modification fallback validation failed: "
-                    f"{type(fallback_error).__name__}: {fallback_error}",
+                    f"{stage} failed: {type(e).__name__}: {e}; trying local geometric fallback.",
+                )
+                print(
+                    f"[PaintDrawing] {stage} failed for modification {description!r}: "
+                    f"{type(e).__name__}: {e}"
                 )
                 traceback.print_exc()
-                return (
-                    f"Drawing modification failed ({type(e).__name__}: {e}); local "
-                    f"fallback was invalid ({type(fallback_error).__name__}: {fallback_error})."
+                fallback = _fallback_drawing_plan(description, drawing_session=session)
+                if fallback is None:
+                    error = f"{type(e).__name__}: {e}"
+                    _drawing_status(
+                        player,
+                        f"No local geometric fallback supports this modification; "
+                        f"existing drawing left unchanged ({error}).",
+                    )
+                    return (
+                        f"Drawing modification failed during {stage} ({error}); "
+                        "no local fallback is available."
+                    )
+                fallback_name, raw_plan = fallback
+                _drawing_status(
+                    player,
+                    f"Using local {fallback_name} fallback after AI planner failure.",
                 )
+                try:
+                    operations = _validate_drawing_plan(raw_plan)
+                except Exception as fallback_error:
+                    _drawing_status(
+                        player,
+                        f"Local modification fallback validation failed: "
+                        f"{type(fallback_error).__name__}: {fallback_error}",
+                    )
+                    traceback.print_exc()
+                    return (
+                        f"Drawing modification failed ({type(e).__name__}: {e}); local "
+                        f"fallback was invalid ({type(fallback_error).__name__}: {fallback_error})."
+                    )
 
         tool_error = _select_paint_pencil()
         if tool_error:
@@ -1602,6 +2058,10 @@ def _modify_paint_drawing(description: str, player, session: dict) -> str:
             _drawing_status(player, f"Modification verification failed: {error}")
             return f"Drawing modification verification failed: {error}"
 
+        saved_path = _save_verified_canvas(after, save_path)
+        if saved_path and saved_path.startswith("PNG save failed"):
+            _drawing_status(player, saved_path)
+            return f"Drawing modification is visible in Paint, but {saved_path}."
         session["modifications"][-1]["verified"] = True
         _store_drawing_session(session)
         result = (
@@ -1609,6 +2069,7 @@ def _modify_paint_drawing(description: str, player, session: dict) -> str:
             f"{session['subject']} in Paint "
             f"({len(operations)} new operations; {changed_pixels} changed pixels"
             + (f"; local {fallback_name} fallback" if fallback_name else "")
+            + (f"; PNG saved to {saved_path}" if saved_path else "")
             + ")."
         )
         _drawing_status(player, f"Verified modification: {description} ({changed_pixels} changed pixels).")
@@ -1619,78 +2080,434 @@ def _modify_paint_drawing(description: str, player, session: dict) -> str:
         return f"Drawing modification execution failed ({type(e).__name__}): {e}"
 
 
-def _draw_paint_object(description: str, player=None) -> str:
+def _diagram_type_for_request(description: str) -> str | None:
+    lowered = description.casefold()
+    if not re.search(
+        r"\b(?:diagram|flowchart|uml|sequence diagram|mind\s*map|"
+        r"network diagram|architecture diagram)\b",
+        lowered,
+    ):
+        return None
+    if re.search(r"\b(?:sequence|sequence diagram)\b", lowered):
+        return "sequence"
+    if re.search(r"\b(?:mind\s*map|mindmap)\b", lowered):
+        return "mindmap"
+    if re.search(r"\b(?:network diagram|network topology)\b", lowered):
+        return "network"
+    if re.search(r"\b(?:architecture diagram|software architecture)\b", lowered):
+        return "architecture"
+    if re.search(r"\b(?:uml|class diagram)\b", lowered):
+        return "class"
+    return "flowchart"
+
+
+def _diagram_label(description: str) -> str:
+    subject = re.sub(
+        r"^\s*(?:(?:please|can you|could you)\s+)?"
+        r"(?:create|make|draw|build|generate)\s+",
+        "",
+        description,
+        flags=re.IGNORECASE,
+    )
+    subject = re.sub(
+        r"^(?:a|an|the)\s+",
+        "",
+        subject,
+        flags=re.IGNORECASE,
+    )
+    subject = re.sub(
+        r"\b(?:flowchart|uml|sequence diagram|mind\s*map|network diagram|"
+        r"architecture diagram|diagram)\b",
+        "",
+        subject,
+        flags=re.IGNORECASE,
+    )
+    subject = re.sub(r"\b(?:in|on)\s+paint\b", "", subject, flags=re.IGNORECASE)
+    subject = re.sub(r"[\[\]{}()<>\"`|]", " ", subject)
+    subject = re.sub(r"\s+", " ", subject).strip(" .,:;!?-")
+    return subject[:100] or "A simple process"
+
+
+def _diagram_source(description: str, diagram_type: str) -> tuple[str, str]:
+    label = _diagram_label(description)
+    if diagram_type == "sequence":
+        source = (
+            "sequenceDiagram\n"
+            "    actor User\n"
+            "    participant System\n"
+            f"    User->>System: Request {label}\n"
+            "    System-->>User: Return result"
+        )
+    elif diagram_type == "mindmap":
+        source = (
+            "mindmap\n"
+            f"  root(({label}))\n"
+            "    Inputs\n"
+            "    Process\n"
+            "    Outputs"
+        )
+    elif diagram_type == "network":
+        source = (
+            "graph LR\n"
+            "    Client[Client device] --> Router[Network router]\n"
+            "    Router --> Firewall[Firewall]\n"
+            "    Firewall --> Service[Requested service]"
+        )
+    elif diagram_type == "architecture":
+        source = (
+            "flowchart LR\n"
+            "    User([User]) --> Client[Client application]\n"
+            "    Client --> Service[Application service]\n"
+            "    Service --> Data[(Data store)]\n"
+            f"    Service --> Result[{label}]"
+        )
+    elif diagram_type == "class":
+        source = (
+            "classDiagram\n"
+            "    class User {\n"
+            "        +request()\n"
+            "    }\n"
+            f"    class {re.sub(r'[^A-Za-z0-9_]', '', label.title()) or 'System'} {{\n"
+            "        +process()\n"
+            "    }\n"
+            "    User --> System"
+        )
+    else:
+        source = (
+            "flowchart TD\n"
+            "    Start([Start]) --> Request[Receive request]\n"
+            "    Request --> Validate{Input valid?}\n"
+            "    Validate -->|Yes| Process["
+            + label
+            + "]\n"
+            "    Validate -->|No| Retry[Request clarification]\n"
+            "    Process --> Done([Complete])\n"
+            "    Retry --> Done"
+        )
+    return "mermaid", source
+
+
+def _drawing_output_path(description: str, requested: str | None = None) -> Path:
+    if requested:
+        path = Path(requested).expanduser()
+        if path.suffix.casefold() != ".png":
+            path = path.with_suffix(".png")
+    else:
+        safe_name = re.sub(r"[^A-Za-z0-9_-]+", "_", description).strip("_")
+        safe_name = (safe_name[:48] or "drawing").casefold()
+        filename = f"jarvis_{safe_name}_{time.strftime('%Y%m%d_%H%M%S')}.png"
+        path = get_desktop_path() / "JARVIS_Drawings" / filename
+    path = path.resolve()
+    if path.exists():
+        raise FileExistsError(f"Refusing to overwrite existing drawing: {path}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def _unique_sibling_path(path: Path) -> Path:
+    if not path.exists():
+        return path
+    for index in range(1, 1000):
+        candidate = path.with_name(f"{path.stem}_{index}{path.suffix}")
+        if not candidate.exists():
+            return candidate
+    raise FileExistsError(f"Could not find an unused filename beside {path}.")
+
+
+def _save_canvas_png(image, path: str | Path) -> Path:
+    from PIL import Image
+
+    target = _drawing_output_path("drawing", str(path))
+    Image.fromarray(image).save(target, format="PNG")
+    with Image.open(target) as saved:
+        saved.verify()
+    return target
+
+
+def _fit_image_to_paint_canvas(
+    source: Path,
+    target: Path,
+    canvas_size: tuple[int, int],
+) -> None:
+    from PIL import Image
+
+    with Image.open(source) as image:
+        image.load()
+        fitted = image.convert("RGBA")
+    fitted.thumbnail(canvas_size, Image.Resampling.LANCZOS)
+    background = Image.new("RGB", canvas_size, "white")
+    x = (canvas_size[0] - fitted.width) // 2
+    y = (canvas_size[1] - fitted.height) // 2
+    background.paste(fitted, (x, y), fitted)
+    background.save(target, format="PNG")
+
+
+def _open_image_in_paint(image_path: Path, description: str, player=None) -> str:
+    _drawing_status(player, f"Preparing to import {image_path.name} into Paint.")
+    canvas, error = _prepare_paint_canvas()
+    if error:
+        return f"Image was saved to {image_path}, but Paint could not be prepared: {error}"
+    if not _paint_canvas_is_blank(canvas):
+        return (
+            f"Image was saved to {image_path}, but Paint's canvas already contains artwork. "
+            "No existing content was replaced; open a blank Paint canvas and retry."
+        )
+
+    left, top, width, height = canvas
+    fitted_path = _unique_sibling_path(
+        image_path.with_name(f"{image_path.stem}_paint.png")
+    )
+    screenshot_path = _unique_sibling_path(
+        image_path.with_name(f"{image_path.stem}_paint_canvas.png")
+    )
+    try:
+        _fit_image_to_paint_canvas(
+            image_path,
+            fitted_path,
+            (width, height),
+        )
+        before = _capture_paint_canvas(canvas)
+        pyautogui.hotkey("ctrl", "o")
+        time.sleep(0.7)
+        opened_with_uia = False
+        try:
+            from pywinauto import Desktop
+            dialog = Desktop(backend="uia").window(title_re="Open")
+            dialog.wait("visible enabled", timeout=5)
+            filename = dialog.child_window(
+                auto_id="1148",
+                control_type="Edit",
+            )
+            filename.set_edit_text(str(fitted_path))
+            dialog.child_window(
+                title="Open",
+                control_type="Button",
+            ).click_input()
+            opened_with_uia = True
+        except Exception as uia_error:
+            print(f"[PaintDrawing] File dialog UIA route unavailable: {uia_error}")
+
+        if not opened_with_uia:
+            if _PYPERCLIP:
+                pyperclip.copy(str(fitted_path))
+                pyautogui.hotkey("ctrl", "v")
+            else:
+                pyautogui.write(str(fitted_path), interval=0.01)
+            pyautogui.press("enter")
+
+        deadline = time.monotonic() + 15
+        updated_canvas = None
+        while time.monotonic() < deadline:
+            window = _paint_window()
+            if window:
+                focus_error = _activate_paint_window(window)
+                if focus_error:
+                    time.sleep(0.2)
+                    continue
+                updated_canvas = _find_paint_canvas()
+                if updated_canvas:
+                    image = _capture_paint_canvas(updated_canvas)
+                    if (
+                        _canvas_changed_pixel_count(before, image) >= 100
+                        and _canvas_ink_pixel_count(image) >= 100
+                    ):
+                        break
+            time.sleep(0.25)
+        else:
+            return (
+                f"Image was saved to {image_path}, but Paint did not visibly load it; "
+                "canvas verification failed."
+            )
+
+        from PIL import Image
+        Image.fromarray(image).save(screenshot_path, format="PNG")
+        _store_drawing_session(None)
+        return (
+            f"Imported and verified {description} in Paint. Image saved to {image_path}; "
+            f"Paint-fitted PNG: {fitted_path}; canvas screenshot: {screenshot_path} "
+            f"({updated_canvas[2]}x{updated_canvas[3]} visible canvas)."
+        )
+    except Exception as exc:
+        return (
+            f"Image was saved to {image_path}, but Paint import failed "
+            f"({type(exc).__name__}: {exc})."
+        )
+
+
+def _render_diagram_in_paint(
+    description: str,
+    diagram_type: str,
+    save_path: str | None = None,
+    player=None,
+) -> str:
+    from actions.drawing_providers import render_kroki_diagram
+
+    provider_type, source = _diagram_source(description, diagram_type)
+    try:
+        image_data = render_kroki_diagram(source, diagram_type=provider_type)
+        output_path = _drawing_output_path(description, save_path)
+        from PIL import Image
+        image = Image.open(io.BytesIO(image_data))
+        image.load()
+        image.convert("RGB").save(output_path, format="PNG")
+    except Exception as exc:
+        _drawing_status(player, f"Kroki diagram rendering failed: {exc}")
+        return f"Diagram rendering failed through Kroki: {type(exc).__name__}: {exc}"
+    _drawing_status(player, f"Kroki rendered the diagram to {output_path}.")
+    return _open_image_in_paint(output_path, description, player)
+
+
+def _generate_and_import_artwork(
+    description: str,
+    settings: dict,
+    save_path: str | None = None,
+    player=None,
+) -> str:
+    from actions.drawing_providers import generate_image
+
+    prompt = (
+        "Create original artwork, not based on an existing character, franchise, "
+        "logo, or copyrighted design. Subject: "
+        + description.strip()
+    )
+    image_data, provider = generate_image(prompt, settings)
+    output_path = _drawing_output_path(description, save_path)
+    from PIL import Image
+    image = Image.open(io.BytesIO(image_data))
+    image.load()
+    image.convert("RGB").save(output_path, format="PNG")
+    _drawing_status(player, f"{provider} artwork saved to {output_path}.")
+    return _open_image_in_paint(output_path, description, player)
+
+
+def _save_verified_canvas(after, save_path: str | None) -> str | None:
+    if not save_path:
+        return None
+    try:
+        return str(_save_canvas_png(after, save_path))
+    except Exception as exc:
+        return f"PNG save failed ({type(exc).__name__}: {exc})"
+
+
+def _draw_paint_object(
+    description: str,
+    player=None,
+    save_path: str | None = None,
+) -> str:
     if not isinstance(description, str) or not description.strip():
         error = "Drawing plan generation failed: no drawing subject was provided."
         _drawing_status(player, error)
         return error
     description = description.strip()
+    if re.search(
+        r"\b(?:iron\s*man|tony\s+stark|avengers|marvel)\b",
+        description,
+        re.IGNORECASE,
+    ):
+        return (
+            "I can’t create or reproduce that copyrighted character. "
+            "Request an original armored character with distinct, non-franchise design "
+            "details instead."
+        )
     session = _get_drawing_session()
     if is_drawing_modification(description, has_session=bool(session)):
         if not session:
             error = "Drawing modification rejected: no active Paint drawing session. Draw an object first."
             _drawing_status(player, error)
             return error
-        return _modify_paint_drawing(description, player, session)
+        return _modify_paint_drawing(
+            description,
+            player,
+            session,
+            save_path=save_path,
+        )
 
     _drawing_status(player, f"Request received: {description}")
-    stage = "AI planning request"
-    try:
-        _drawing_status(
-            player,
-            f"Planner request started: Gemini {DRAWING_PLAN_MODEL} "
-            f"(up to {DRAWING_PLAN_MAX_ATTEMPTS} attempts), then OpenRouter "
-            f"openrouter/free if configured.",
+    diagram_type = _diagram_type_for_request(description)
+    if diagram_type:
+        return _render_diagram_in_paint(
+            description,
+            diagram_type,
+            save_path=save_path,
+            player=player,
         )
-        raw_plan = _generate_drawing_plan(description)
-        planner_provider = raw_plan.get(
-            "_planner_provider",
-            f"Gemini {DRAWING_PLAN_MODEL}",
-        )
-        _drawing_status(
-            player,
-            f"{planner_provider} response received; drawing-plan validation started.",
-        )
-        stage = f"{planner_provider} plan validation"
-        operations = _validate_drawing_plan(raw_plan)
-    except Exception as e:
-        stage = getattr(e, "stage", stage)
-        error_detail = f"{type(e).__name__}: {e}"
-        _drawing_status(player, f"{stage} failed: {error_detail}")
-        print(f"[PaintDrawing] {stage} failed for {description!r}: {error_detail}")
-        traceback.print_exc()
-        fallback = _fallback_drawing_plan(description)
-        if fallback is None:
-            return (
-                f"Drawing planning failed during {stage}: {error_detail}; "
-                "no local fallback is available for this subject."
-            )
+
+    fallback = _fallback_drawing_plan(description)
+    fallback_name = None
+    error_detail = None
+    planner_provider = None
+    if fallback:
         fallback_name, raw_plan = fallback
         _drawing_status(
             player,
-            f"Using local {fallback_name} fallback after planner failure: {error_detail}",
+            f"Using local {fallback_name} drawing engine; no AI request needed.",
         )
         try:
             operations = _validate_drawing_plan(raw_plan)
-        except Exception as fallback_error:
+        except Exception as exc:
             _drawing_status(
                 player,
-                f"Local fallback validation failed: "
-                f"{type(fallback_error).__name__}: {fallback_error}",
+                f"Local {fallback_name} plan validation failed: {exc}",
             )
+            return f"Local drawing plan validation failed: {type(exc).__name__}: {exc}"
+        plan_source = f"Local {fallback_name} drawing engine"
+    else:
+        image_settings = _load_config().get("image_generation", {})
+        if isinstance(image_settings, dict) and image_settings.get("provider"):
+            try:
+                result = _generate_and_import_artwork(
+                    description,
+                    image_settings,
+                    save_path=save_path,
+                    player=player,
+                )
+            except Exception as exc:
+                from actions.drawing_providers import DrawingProviderError
+                if not isinstance(exc, DrawingProviderError):
+                    _drawing_status(
+                        player,
+                        f"Image generation/import failed: {type(exc).__name__}: {exc}",
+                    )
+                    return (
+                        f"Image generation/import failed "
+                        f"({type(exc).__name__}: {exc})."
+                    )
+                _drawing_status(
+                    player,
+                    f"Configured image provider unavailable: {exc}; trying vector planner.",
+                )
+            else:
+                return result
+
+        stage = "AI planning request"
+        try:
+            _drawing_status(
+                player,
+                f"No local template matched; requesting one drawing plan from "
+                f"Gemini {DRAWING_PLAN_MODEL}, then OpenRouter if configured.",
+            )
+            raw_plan = _generate_drawing_plan(description)
+            planner_provider = raw_plan.get(
+                "_planner_provider",
+                f"Gemini {DRAWING_PLAN_MODEL}",
+            )
+            _drawing_status(
+                player,
+                f"{planner_provider} response received; drawing-plan validation started.",
+            )
+            stage = f"{planner_provider} plan validation"
+            operations = _validate_drawing_plan(raw_plan)
+        except Exception as e:
+            stage = getattr(e, "stage", stage)
+            error_detail = f"{type(e).__name__}: {e}"
+            _drawing_status(player, f"{stage} failed: {error_detail}")
+            print(f"[PaintDrawing] {stage} failed for {description!r}: {error_detail}")
             traceback.print_exc()
             return (
-                f"Drawing planning failed ({error_detail}); local {fallback_name} "
-                f"fallback was invalid: {type(fallback_error).__name__}: {fallback_error}"
+                f"Drawing planning failed during {stage}: {error_detail}; "
+                "no local template is available for this subject."
             )
-    else:
-        fallback_name = None
-        error_detail = None
-    plan_source = (
-        f"Local {fallback_name} fallback"
-        if fallback_name
-        else f"AI plan from {planner_provider}"
-    )
+        plan_source = f"AI plan from {planner_provider}"
     _drawing_status(
         player,
         f"{plan_source} validated: {len(operations)} operations.",
@@ -1755,10 +2572,15 @@ def _draw_paint_object(description: str, player=None) -> str:
             error = f"canvas changed by only {changed_pixels} pixels; drawing was not verified."
             _drawing_status(player, f"Verification failed: {error}")
             return f"Drawing verification failed: {error}"
+        saved_path = _save_verified_canvas(after, save_path)
+        if saved_path and saved_path.startswith("PNG save failed"):
+            _drawing_status(player, saved_path)
+            return f"Drawing is visible in Paint, but {saved_path}."
         result = (
             f"Drew and verified {description} in Paint "
             f"({len(operations)} operations; {changed_pixels} changed pixels; {plan_source}"
             + (f" after planner failure: {error_detail}" if error_detail else "")
+            + (f"; PNG saved to {saved_path}" if saved_path else "")
             + ")."
         )
         _store_drawing_session({
@@ -2132,7 +2954,11 @@ def computer_control(
                     player.write_log(f"Drawing: {message}")
                 return message
             try:
-                return _draw_paint_object(params.get("description", ""), player=player)
+                return _draw_paint_object(
+                    params.get("description", ""),
+                    player=player,
+                    save_path=params.get("save_path"),
+                )
             finally:
                 _PAINT_DRAWING_LOCK.release()
 

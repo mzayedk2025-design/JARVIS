@@ -3,6 +3,9 @@ import sys
 import time
 import base64
 import logging
+import math
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Optional
 
@@ -33,6 +36,55 @@ def _load_api_key() -> str:
     except Exception as e:
         raise RuntimeError(f"Failed to load OpenRouter API key: {e}")
 
+
+def _header(headers, name: str) -> str:
+    target = name.casefold()
+    for key, value in (headers or {}).items():
+        if str(key).casefold() == target:
+            return str(value).strip()
+    return ""
+
+
+def _parse_http_time(value: str, now: float, *, numeric_is_epoch: bool) -> float | None:
+    value = (value or "").strip()
+    if not value:
+        return None
+    try:
+        numeric = float(value)
+        if not math.isfinite(numeric):
+            return None
+        if numeric_is_epoch:
+            timestamp = numeric if numeric > now - 60 else now + max(0, numeric)
+        else:
+            timestamp = now + max(0, numeric)
+        return timestamp if timestamp <= now + 366 * 86400 else None
+    except ValueError:
+        pass
+    try:
+        parsed = parsedate_to_datetime(value)
+    except (TypeError, ValueError, OverflowError):
+        try:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    timestamp = parsed.timestamp()
+    if timestamp > now + 366 * 86400:
+        return None
+    return timestamp
+
+
+def _next_utc_day(timestamp: float) -> float:
+    now = datetime.fromtimestamp(timestamp, timezone.utc)
+    next_day = (now + timedelta(days=1)).replace(
+        hour=0,
+        minute=0,
+        second=0,
+        microsecond=0,
+    )
+    return next_day.timestamp()
+
 FREE_ROUTER = "openrouter/free"
 TEXT_MODELS: list[str] = [FREE_ROUTER]
 VISION_MODELS: list[str] = [FREE_ROUTER]
@@ -50,6 +102,19 @@ RATE_LIMIT_COOLDOWN   = 60   # seconds before retrying a rate-limited model
 _rate_limited: dict[str, float] = {}
 _unavailable_models: set[str] = set()
 
+
+class OpenRouterRequestError(RuntimeError):
+    def __init__(
+        self,
+        category: str,
+        message: str,
+        status_code: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.category = category
+        self.status_code = status_code
+
+
 class OpenRouterClient:
 
     def __init__(self) -> None:
@@ -60,21 +125,33 @@ class OpenRouterClient:
             "HTTP-Referer":  "https://github.com/mark-xxv",
             "X-Title":       "MARK XXV",
         }
+        logger.info("[OpenRouter] API key loaded from configured api_keys.json.")
+
+    @staticmethod
+    def _response_detail(response: requests.Response) -> str:
+        body = (getattr(response, "text", "") or "").strip()
+        return body[:500]
 
     def _is_rate_limited(self, model: str) -> bool:
-        ts = _rate_limited.get(model)
-        if ts is None:
+        reset_at = _rate_limited.get(model)
+        if reset_at is None:
             return False
-        if time.time() - ts > RATE_LIMIT_COOLDOWN:
+        if time.time() >= reset_at:
             del _rate_limited[model]
             return False
         return True
 
-    def _mark_rate_limited(self, model: str) -> None:
-        _rate_limited[model] = time.time()
+    def _mark_rate_limited(self, model: str, reset_at: float | None = None) -> None:
+        now = time.time()
+        reset_at = reset_at or now + RATE_LIMIT_COOLDOWN
+        _rate_limited[model] = max(now, reset_at)
+        reset_text = datetime.fromtimestamp(
+            _rate_limited[model],
+            timezone.utc,
+        ).isoformat()
         logger.warning(
             f"[OpenRouter] Rate limited: {model} — "
-            f"cooling down for {RATE_LIMIT_COOLDOWN}s"
+            f"requests suppressed until {reset_text} UTC"
         )
 
     def _retry_delay(self, response: requests.Response, attempt: int) -> float:
@@ -82,13 +159,44 @@ class OpenRouterClient:
             RETRY_BASE_DELAY * (2 ** (attempt - 1)),
             MAX_RETRY_DELAY,
         )
-        retry_after = response.headers.get("Retry-After")
-        if retry_after:
-            try:
-                delay = max(delay, float(retry_after))
-            except ValueError:
-                pass
-        return min(delay, MAX_RETRY_DELAY)
+        now = time.time()
+        retry_at = _parse_http_time(
+            _header(getattr(response, "headers", {}), "Retry-After"),
+            now,
+            numeric_is_epoch=False,
+        )
+        if retry_at is not None:
+            delay = max(delay, retry_at - now)
+        return max(0, delay)
+
+    def _rate_limit_details(self, response) -> tuple[bool, float | None]:
+        headers = getattr(response, "headers", {})
+        body = self._response_detail(response).casefold()
+        daily_quota = any(term in body for term in (
+            "free-models-per-day",
+            "per-day",
+            "daily quota",
+            "daily limit",
+            "quota for today",
+        ))
+        now = time.time()
+        retry_at = _parse_http_time(
+            _header(headers, "Retry-After"),
+            now,
+            numeric_is_epoch=False,
+        )
+        reset_at = _parse_http_time(
+            _header(headers, "X-RateLimit-Reset"),
+            now,
+            numeric_is_epoch=True,
+        )
+        future_resets = [value for value in (retry_at, reset_at) if value is not None]
+        provider_reset = max(future_resets) if future_resets else None
+        remaining = _header(headers, "X-RateLimit-Remaining")
+        exhausted = daily_quota or remaining == "0"
+        if daily_quota and provider_reset is None:
+            provider_reset = _next_utc_day(now)
+        return exhausted, provider_reset
 
     def _call(
         self,
@@ -110,10 +218,14 @@ class OpenRouterClient:
             payload["response_format"] = response_format
 
         if model in _unavailable_models:
-            logger.info(f"[OpenRouter] Skipping unavailable model: {model}")
-            return None
+            raise OpenRouterRequestError(
+                "model_unavailable",
+                f"OpenRouter model {model!r} is cached as unavailable (HTTP 404).",
+                404,
+            )
 
-        for attempt in range(1, max_retries + 1):
+        attempts = max(1, int(max_retries))
+        for attempt in range(1, attempts + 1):
             try:
                 resp = requests.post(
                     API_URL,
@@ -122,42 +234,101 @@ class OpenRouterClient:
                     timeout=timeout,
                 )
             except requests.exceptions.RequestException as e:
-                logger.warning(f"[OpenRouter] {model} → Request failed: {e}")
-                if attempt == max_retries:
-                    return None
+                if attempt == attempts:
+                    logger.error(
+                        f"[OpenRouter] {model} → network failure after "
+                        f"{attempts} attempt(s): {type(e).__name__}: {e}"
+                    )
+                    raise OpenRouterRequestError(
+                        "network_failure",
+                        f"OpenRouter network request failed after {attempts} attempt(s): "
+                        f"{type(e).__name__}: {e}",
+                    ) from e
                 delay = min(RETRY_BASE_DELAY * (2 ** (attempt - 1)), MAX_RETRY_DELAY)
                 logger.warning(
-                    f"[OpenRouter] {model} → retrying after network error "
-                    f"(attempt {attempt}/{max_retries}) in {delay:g}s"
+                    f"[OpenRouter] {model} → network failure "
+                    f"(attempt {attempt}/{attempts}): {type(e).__name__}: {e}; "
+                    f"retrying in {delay:g}s"
                 )
                 time.sleep(delay)
                 continue
 
-            if resp.status_code == 429 or 500 <= resp.status_code <= 599:
-                status_code = resp.status_code
-                response_detail = (getattr(resp, "text", "") or "")[:300]
-                logger.warning(
-                    f"[OpenRouter] {model} → HTTP {status_code}"
-                    f"{': ' + response_detail if response_detail else ''}"
+            status_code = resp.status_code
+            response_detail = self._response_detail(resp)
+            body_suffix = f"; response body: {response_detail}" if response_detail else ""
+
+            if status_code in (401, 403):
+                message = (
+                    f"OpenRouter authentication failed (HTTP {status_code})"
+                    f"{body_suffix}. Check the configured API key and account access."
                 )
-                if attempt == max_retries:
-                    if status_code == 429:
-                        self._mark_rate_limited(model)
-                    return None
+                logger.error(f"[OpenRouter] {model} → authentication_error: {message}")
+                raise OpenRouterRequestError("authentication_error", message, status_code)
+
+            if status_code == 404:
+                _unavailable_models.add(model)
+                message = (
+                    f"OpenRouter model {model!r} is unavailable (HTTP 404)"
+                    f"{body_suffix}."
+                )
+                logger.error(f"[OpenRouter] {model} → model_unavailable: {message}")
+                raise OpenRouterRequestError("model_unavailable", message, status_code)
+
+            if status_code == 429 or 500 <= status_code <= 599:
+                category = "rate_limited" if status_code == 429 else "server_error"
+                message = (
+                    f"OpenRouter {category} for {model!r} (HTTP {status_code})"
+                    f"{body_suffix}."
+                )
+                logger.warning(
+                    f"[OpenRouter] {model} → {category}: {message}"
+                )
                 delay = self._retry_delay(resp, attempt)
+                reset_at = None
+                if status_code == 429:
+                    quota_exhausted, reset_at = self._rate_limit_details(resp)
+                    if quota_exhausted:
+                        reset_at = reset_at or time.time() + RATE_LIMIT_COOLDOWN
+                        self._mark_rate_limited(model, reset_at)
+                        reset_text = datetime.fromtimestamp(
+                            reset_at,
+                            timezone.utc,
+                        ).isoformat()
+                        message += (
+                            " Provider quota is exhausted; no retry will be attempted "
+                            f"before {reset_text} UTC."
+                        )
+                        raise OpenRouterRequestError(category, message, status_code)
+
+                    if reset_at is not None:
+                        delay = max(delay, reset_at - time.time())
+                    if delay > MAX_RETRY_DELAY:
+                        reset_at = reset_at or time.time() + delay
+                        self._mark_rate_limited(model, reset_at)
+                        reset_text = datetime.fromtimestamp(
+                            reset_at,
+                            timezone.utc,
+                        ).isoformat()
+                        message += (
+                            " Provider reset information exceeds the short retry window; "
+                            f"requests are suppressed until {reset_text} UTC."
+                        )
+                        raise OpenRouterRequestError(category, message, status_code)
+
+                if attempt == attempts:
+                    if status_code == 429:
+                        self._mark_rate_limited(model, reset_at)
+                    raise OpenRouterRequestError(category, message, status_code)
+                if status_code != 429:
+                    delay = min(delay, MAX_RETRY_DELAY)
                 logger.warning(
                     f"[OpenRouter] {model} → retrying HTTP {status_code} "
-                    f"(attempt {attempt}/{max_retries}) in {delay:g}s"
+                    f"(attempt {attempt}/{attempts}) in {delay:g}s"
                 )
                 time.sleep(delay)
                 continue
 
-            if resp.status_code == 404:
-                _unavailable_models.add(model)
-                logger.warning(f"[OpenRouter] {model} → HTTP 404; skipping future attempts")
-                return None
-
-            if resp.status_code == 200:
+            if status_code == 200:
                 try:
                     data = resp.json()
                     content = (
@@ -166,18 +337,22 @@ class OpenRouterClient:
                         .get("content", "")
                     )
                 except (ValueError, IndexError, AttributeError, TypeError) as e:
-                    logger.warning(f"[OpenRouter] {model} → Invalid response: {e}")
-                    return None
+                    message = f"OpenRouter returned invalid JSON for {model!r}: {e}"
+                    logger.error(f"[OpenRouter] {model} → invalid_response: {message}")
+                    raise OpenRouterRequestError("invalid_response", message) from e
                 if content:
                     logger.info(f"[OpenRouter] Success: {model}")
                     return content.strip()
-                logger.warning(f"[OpenRouter] {model} → Empty response content")
-                return None
+                message = f"OpenRouter returned empty response content for {model!r}."
+                logger.error(f"[OpenRouter] {model} → invalid_response: {message}")
+                raise OpenRouterRequestError("invalid_response", message, status_code)
 
-            logger.warning(f"[OpenRouter] {model} → HTTP {resp.status_code}")
-            return None
-
-        return None
+            message = (
+                f"OpenRouter request for {model!r} failed with HTTP {status_code}"
+                f"{body_suffix}."
+            )
+            logger.error(f"[OpenRouter] {model} → http_error: {message}")
+            raise OpenRouterRequestError("http_error", message, status_code)
 
     def _call_with_fallback(
         self,
@@ -203,30 +378,71 @@ class OpenRouterClient:
             candidates.append(fallback_model)
             fallback_count += 1
 
+        failures = []
         for candidate in candidates:
             if candidate in _unavailable_models:
-                logger.info(f"[OpenRouter] Skipping unavailable model: {candidate}")
+                failure = OpenRouterRequestError(
+                    "model_unavailable",
+                    f"OpenRouter model {candidate!r} is cached as unavailable (HTTP 404).",
+                    404,
+                )
+                failures.append(failure)
+                logger.warning(f"[OpenRouter] {failure}")
                 continue
             if self._is_rate_limited(candidate):
-                logger.info(f"[OpenRouter] Skipping rate-limited model: {candidate}")
+                reset_at = _rate_limited.get(candidate)
+                reset_text = (
+                    datetime.fromtimestamp(reset_at, timezone.utc).isoformat()
+                    if reset_at is not None
+                    else "unknown"
+                )
+                failure = OpenRouterRequestError(
+                    "rate_limited",
+                    f"OpenRouter model {candidate!r} is rate-limited until "
+                    f"{reset_text} UTC.",
+                    429,
+                )
+                failures.append(failure)
+                logger.warning(f"[OpenRouter] {failure}")
                 continue
             logger.info(f"[OpenRouter] Trying: {candidate}")
-            result = self._call(
-                candidate,
-                messages,
-                max_tokens,
-                temperature,
-                response_format,
-                timeout,
-                max_retries,
-            )
-            if result:
-                return result
+            try:
+                result = self._call(
+                    candidate,
+                    messages,
+                    max_tokens,
+                    temperature,
+                    response_format,
+                    timeout,
+                    max_retries,
+                )
+                if result:
+                    return result
+            except OpenRouterRequestError as e:
+                failures.append(e)
+                logger.warning(
+                    f"[OpenRouter] {candidate} failed; considering another configured model: "
+                    f"{e.category}: {e}"
+                )
 
-        raise RuntimeError(
-            "[OpenRouter] Requested model and free-router fallback failed, "
-            "are unavailable, or are rate-limited. "
-            "Check your API key and network connection."
+        if failures:
+            categories = ", ".join(dict.fromkeys(failure.category for failure in failures))
+            details = " | ".join(str(failure) for failure in failures)
+            status_codes = [
+                failure.status_code for failure in failures
+                if failure.status_code is not None
+            ]
+            status_code = status_codes[-1] if status_codes else None
+            raise OpenRouterRequestError(
+                categories,
+                f"[OpenRouter] All configured model attempts failed "
+                f"(categories: {categories}): {details}",
+                status_code,
+            )
+
+        raise OpenRouterRequestError(
+            "no_model",
+            "[OpenRouter] No configured models were available for this request.",
         )
 
     def chat(

@@ -47,7 +47,8 @@ def _get_macos_wifi_interface() -> str:
 
 def volume_up():
     if _OS == "Windows":
-        for _ in range(5): pyautogui.press("volumeup")
+        current = _windows_audio_control("get")["volume"]
+        return _windows_audio_control("set", min(100, current + 10))
     elif _OS == "Darwin":
         subprocess.run(["osascript", "-e",
             "set volume output volume (output volume of (get volume settings) + 10)"],
@@ -58,7 +59,8 @@ def volume_up():
 
 def volume_down():
     if _OS == "Windows":
-        for _ in range(5): pyautogui.press("volumedown")
+        current = _windows_audio_control("get")["volume"]
+        return _windows_audio_control("set", max(0, current - 10))
     elif _OS == "Darwin":
         subprocess.run(["osascript", "-e",
             "set volume output volume (output volume of (get volume settings) - 10)"],
@@ -69,7 +71,7 @@ def volume_down():
 
 def volume_mute():
     if _OS == "Windows":
-        pyautogui.press("volumemute")
+        return _windows_audio_control("mute", True)
     elif _OS == "Darwin":
         subprocess.run(["osascript", "-e", "set volume with output muted"],
             capture_output=True)
@@ -80,21 +82,7 @@ def volume_mute():
 def volume_set(value: int):
     value = max(0, min(100, int(value)))
     if _OS == "Windows":
-        try:
-            import math
-            from ctypes import cast, POINTER
-            from comtypes import CLSCTX_ALL
-            from pycaw.pycaw import AudioUtilities, IAudioEndpointVolume
-            devices   = AudioUtilities.GetSpeakers()
-            interface = devices.Activate(IAudioEndpointVolume._iid_, CLSCTX_ALL, None)
-            vol       = cast(interface, POINTER(IAudioEndpointVolume))
-            vol_db    = -65.25 if value == 0 else max(-65.25, 20 * math.log10(value / 100))
-            vol.SetMasterVolumeLevel(vol_db, None)
-            return
-        except Exception as e:
-            print(f"[Settings] pycaw failed, using keypress fallback: {e}")
-            pyautogui.press("volumemute")
-            pyautogui.press("volumemute")
+        return _windows_audio_control("set", value)
     elif _OS == "Darwin":
         subprocess.run(["osascript", "-e", f"set volume output volume {value}"],
             capture_output=True)
@@ -103,6 +91,142 @@ def volume_set(value: int):
         subprocess.run(["pactl", "set-sink-volume", "@DEFAULT_SINK@", f"{value}%"],
             capture_output=True)
         return
+
+
+def _windows_audio_endpoint(capture: bool = False):
+    from ctypes import POINTER, cast
+    from comtypes import CLSCTX_ALL
+    from pycaw.pycaw import AudioUtilities, IAudioEndpointVolume
+
+    device = (
+        AudioUtilities.GetMicrophone()
+        if capture else AudioUtilities.GetSpeakers()
+    )
+    if device is None:
+        kind = "microphone" if capture else "speaker"
+        raise RuntimeError(f"No default Windows {kind} audio endpoint is available.")
+    endpoint_volume = getattr(device, "EndpointVolume", None)
+    if endpoint_volume is not None:
+        return endpoint_volume
+    interface = device.Activate(IAudioEndpointVolume._iid_, CLSCTX_ALL, None)
+    return cast(interface, POINTER(IAudioEndpointVolume))
+
+
+def _windows_audio_control(operation: str, value=None, capture: bool = False):
+    """Control and verify the default Windows Core Audio endpoint."""
+    import comtypes
+
+    comtypes.CoInitialize()
+    try:
+        endpoint = _windows_audio_endpoint(capture)
+        if operation == "get":
+            return {
+                "volume": round(endpoint.GetMasterVolumeLevelScalar() * 100),
+                "muted": bool(endpoint.GetMute()),
+            }
+        if operation == "set":
+            target = max(0, min(100, int(value)))
+            endpoint.SetMasterVolumeLevelScalar(target / 100.0, None)
+            actual = round(endpoint.GetMasterVolumeLevelScalar() * 100)
+            if actual != target:
+                raise RuntimeError(
+                    f"Windows audio volume verification failed: requested {target}%, "
+                    f"read back {actual}%."
+                )
+            return {"volume": actual, "muted": bool(endpoint.GetMute())}
+        if operation == "mute":
+            target = bool(value)
+            endpoint.SetMute(1 if target else 0, None)
+            actual = bool(endpoint.GetMute())
+            if actual != target:
+                raise RuntimeError(
+                    f"Windows audio mute verification failed: requested "
+                    f"{'muted' if target else 'unmuted'}, read back "
+                    f"{'muted' if actual else 'unmuted'}."
+                )
+            return {"volume": round(endpoint.GetMasterVolumeLevelScalar() * 100),
+                    "muted": actual}
+        raise ValueError(f"Unknown Windows audio operation: {operation}")
+    finally:
+        comtypes.CoUninitialize()
+
+
+def _windows_brightness(mode: str = "get", value: int = 0) -> dict:
+    """Read or set brightness through the Windows monitor WMI interface."""
+    script = r"""
+$ErrorActionPreference = 'Stop'
+try {
+    $monitors = @(Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness)
+    if ($monitors.Count -eq 0) {
+        @{ supported = $false; brightness = $null } | ConvertTo-Json -Compress
+        exit 0
+    }
+    $monitor = $monitors[0]
+    $current = [int]$monitor.CurrentBrightness
+    $previous = $current
+    if ($Mode -ne 'get') {
+        if ($Mode -eq 'up') { $target = [Math]::Min(100, $current + $Value) }
+        elseif ($Mode -eq 'down') { $target = [Math]::Max(0, $current - $Value) }
+        else { $target = [Math]::Max(0, [Math]::Min(100, $Value)) }
+        $method = Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods |
+            Where-Object { $_.InstanceName -eq $monitor.InstanceName } |
+            Select-Object -First 1
+        if (-not $method) {
+            @{ supported = $false; brightness = $current; previous = $previous } |
+                ConvertTo-Json -Compress
+            exit 0
+        }
+        $setResult = Invoke-CimMethod -InputObject $method -MethodName WmiSetBrightness `
+            -Arguments @{ Timeout = [UInt32]1; Brightness = [Byte]$target }
+        if ($setResult -and
+            $setResult.PSObject.Properties['ReturnValue'] -and
+            $setResult.ReturnValue -ne 0) {
+            throw "Brightness interface returned status $($setResult.ReturnValue)."
+        }
+        for ($attempt = 0; $attempt -lt 5; $attempt++) {
+            Start-Sleep -Milliseconds 200
+            $updated = Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness |
+                Where-Object { $_.InstanceName -eq $monitor.InstanceName } |
+                Select-Object -First 1
+            $current = [int]$updated.CurrentBrightness
+            if ($current -eq $target) { break }
+        }
+        if ($current -ne $target) {
+            throw "Brightness verification failed: requested $target%, read back $current%."
+        }
+    }
+    @{ supported = $true; brightness = $current; previous = $previous } |
+        ConvertTo-Json -Compress
+} catch {
+    @{ supported = $null; brightness = $null; error = $_.Exception.Message } |
+        ConvertTo-Json -Compress
+    exit 2
+}
+"""
+    command = [
+        "powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+        f"$Mode = '{mode}'; $Value = {int(value)}; {script}",
+    ]
+    result = subprocess.run(
+        command, capture_output=True, text=True, timeout=12, check=False,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    output = result.stdout.strip().splitlines()
+    if not output:
+        raise RuntimeError(
+            result.stderr.strip() or "Windows returned no brightness status."
+        )
+    try:
+        status = json.loads(output[-1])
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(
+            f"Could not read Windows brightness status: {output[-1]}"
+        ) from exc
+    if status.get("supported") is False:
+        return status
+    if result.returncode or status.get("error"):
+        raise RuntimeError(status.get("error") or result.stderr.strip())
+    return status
 
 def brightness_up():
     if _OS == "Darwin":
@@ -122,16 +246,7 @@ def brightness_up():
                 shell=True, capture_output=True
             )
     else:
-        try:
-            subprocess.run(
-                ["powershell", "-Command",
-                 "(Get-WmiObject -Namespace root/wmi -Class WmiMonitorBrightnessMethods)"
-                 ".WmiSetBrightness(1, [math]::Min(100, "
-                 "(Get-WmiObject -Namespace root/wmi -Class WmiMonitorBrightness).CurrentBrightness + 10))"],
-                capture_output=True, timeout=5
-            )
-        except Exception as e:
-            print(f"[Settings] Brightness up failed on Windows: {e}")
+        return _windows_brightness("up", 10)
 
 def brightness_down():
     if _OS == "Darwin":
@@ -151,16 +266,7 @@ def brightness_down():
                 shell=True, capture_output=True
             )
     else:
-        try:
-            subprocess.run(
-                ["powershell", "-Command",
-                 "(Get-WmiObject -Namespace root/wmi -Class WmiMonitorBrightnessMethods)"
-                 ".WmiSetBrightness(1, [math]::Max(0, "
-                 "(Get-WmiObject -Namespace root/wmi -Class WmiMonitorBrightness).CurrentBrightness - 10))"],
-                capture_output=True, timeout=5
-            )
-        except Exception as e:
-            print(f"[Settings] Brightness down failed on Windows: {e}")
+        return _windows_brightness("down", 10)
 
 def close_app():
     if _OS == "Darwin": pyautogui.hotkey("command", "q")
@@ -562,7 +668,182 @@ ACTION_MAP: dict[str, callable] = {
 _DANGEROUS_ACTIONS = {"restart", "shutdown"}
 
 
+def _parse_direct_control(description: str) -> dict | None:
+    text = re.sub(r"\s+", " ", (description or "").strip().casefold())
+    if not text:
+        return None
+
+    is_mic = bool(re.search(r"\bmic(?:rophone)?\b", text))
+    setting = "microphone" if is_mic else (
+        "brightness" if "brightness" in text else
+        "volume" if re.search(r"\bvolume\b|\bsound\b", text) else None
+    )
+    if not setting:
+        return None
+
+    if setting == "microphone":
+        if re.search(r"\b(unmute|enable|activate)\b", text):
+            return {"action": "microphone_unmute", "value": None}
+        if re.search(r"\b(mute|disable)\b", text):
+            return {"action": "microphone_mute", "value": None}
+        if re.search(r"\b(status|muted|mute state|check|current)\b", text):
+            return {"action": "microphone_get", "value": None}
+        return None
+
+    if setting == "volume" and re.search(r"\b(unmute|sound on)\b", text):
+        return {"action": "volume_unmute", "value": None}
+    if setting == "volume" and re.search(r"\b(mute|silence|sound off)\b", text):
+        return {"action": "volume_mute", "value": None}
+    if re.search(r"\b(max(?:imum)?|full)\b", text):
+        return {"action": f"{setting}_set", "value": 100}
+    if re.search(r"\b(min(?:imum)?|zero)\b", text):
+        return {"action": f"{setting}_set", "value": 0}
+    if setting == "volume" and re.search(r"\b(current|what|check|status)\b", text):
+        return {"action": "volume_get", "value": None}
+
+    number = re.search(r"\b(?:to|at|by)?\s*(\d{1,3})\s*%?", text)
+    if number:
+        amount = max(0, min(100, int(number.group(1))))
+        if re.search(r"\b(increase|raise|up|higher|louder)\b", text):
+            return {"action": f"{setting}_up", "value": amount}
+        if re.search(r"\b(decrease|lower|down|reduce|quieter)\b", text):
+            return {"action": f"{setting}_down", "value": amount}
+        return {"action": f"{setting}_set", "value": amount}
+    if re.search(r"\b(increase|raise|up|higher|brighter|louder)\b", text):
+        return {"action": f"{setting}_up", "value": 10}
+    if re.search(r"\b(decrease|lower|down|reduce|dimmer|quieter)\b", text):
+        return {"action": f"{setting}_down", "value": 10}
+    return None
+
+
+def _coerce_percent(value) -> int:
+    if isinstance(value, str):
+        normalized = value.strip().casefold().rstrip("%").strip()
+        if normalized in {"max", "maximum", "full"}:
+            return 100
+        if normalized in {"min", "minimum", "zero"}:
+            return 0
+        match = re.fullmatch(r"(\d{1,3})(?:\s*percent)?", normalized)
+        if not match:
+            raise ValueError(f"Expected a percentage from 0 to 100, got {value!r}.")
+        value = match.group(1)
+    return max(0, min(100, int(value)))
+
+
+def _run_direct_control(action: str, value=None) -> str:
+    if action.startswith("brightness_"):
+        if _OS != "Windows":
+            raise RuntimeError("Direct verified brightness control is currently available only on Windows.")
+        if action == "brightness_get":
+            status = _windows_brightness("get")
+        else:
+            mode = {
+                "brightness_up": "up",
+                "brightness_down": "down",
+                "brightness_set": "set",
+            }[action]
+            amount = (
+                _coerce_percent(value)
+                if action == "brightness_set"
+                else (10 if value is None else _coerce_percent(value))
+            )
+            status = _windows_brightness(mode, amount)
+        if status.get("supported") is False:
+            return (
+                "Brightness control is not exposed by this display through Windows. "
+                "This is common with external monitors; use the monitor's physical controls."
+            )
+        current = status["brightness"]
+        if action == "brightness_get":
+            return f"Current display brightness is {current}% (verified)."
+        requested = 10 if value is None else _coerce_percent(value)
+        previous = status.get("previous")
+        if action == "brightness_set" and previous == current:
+            return f"Display brightness was already {current}%; no change was needed (verified)."
+        if action == "brightness_up" and previous == current == 100:
+            return "Display brightness is already at maximum (100%); no change was needed."
+        if action == "brightness_down" and previous == current == 0:
+            return "Display brightness is already at minimum (0%); no change was needed."
+        if action in {"brightness_up", "brightness_down"} and previous is not None:
+            actual_change = abs(current - previous)
+            operation = (
+                f"increased by {actual_change}%"
+                if action == "brightness_up"
+                else f"decreased by {actual_change}%"
+            )
+            if actual_change < requested:
+                operation += f" (requested {requested}%; capped at the display limit)"
+            return f"Display brightness {operation}; verified at {current}%."
+        operation = {
+            "brightness_up": f"increased by {requested}%",
+            "brightness_down": f"decreased by {requested}%",
+            "brightness_set": f"set to {requested}%",
+        }[action]
+        return f"Display brightness {operation}; verified at {current}%."
+
+    if action.startswith("volume_"):
+        if _OS != "Windows":
+            raise RuntimeError("Direct verified master-volume control is currently available only on Windows.")
+        if action == "volume_get":
+            status = _windows_audio_control("get")
+            return (
+                f"Current master volume is {status['volume']}% "
+                f"({'muted' if status['muted'] else 'unmuted'}; verified)."
+            )
+        if action == "volume_toggle_mute":
+            current = _windows_audio_control("get")
+            status = _windows_audio_control("mute", not current["muted"])
+            return (
+                f"Master volume is {'muted' if status['muted'] else 'unmuted'} "
+                f"at {status['volume']}% (verified)."
+            )
+        if action in {"volume_mute", "volume_unmute"}:
+            status = _windows_audio_control(
+                "mute", action == "volume_mute"
+            )
+            return (
+                f"Master volume is {'muted' if status['muted'] else 'unmuted'} "
+                f"at {status['volume']}% (verified)."
+            )
+        if action in {"volume_up", "volume_down"}:
+            current = _windows_audio_control("get")["volume"]
+            amount = 10 if value is None else _coerce_percent(value)
+            target = current + amount if action == "volume_up" else current - amount
+            target = max(0, min(100, target))
+            if target == current:
+                limit = "maximum (100%)" if action == "volume_up" else "minimum (0%)"
+                return f"Master volume is already at {limit}; no change was needed."
+        else:
+            if value is None:
+                raise ValueError("A target percentage is required for volume_set.")
+            target = _coerce_percent(value)
+        status = _windows_audio_control("set", target)
+        return (
+            f"Master volume set to {status['volume']}% "
+            f"({'muted' if status['muted'] else 'unmuted'}; verified)."
+        )
+
+    if action.startswith("microphone_"):
+        if _OS != "Windows":
+            raise RuntimeError("Windows microphone endpoint controls are available only on Windows.")
+        if action == "microphone_get":
+            status = _windows_audio_control("get", capture=True)
+        else:
+            status = _windows_audio_control(
+                "mute", action == "microphone_mute", capture=True
+            )
+        state = "muted" if status["muted"] else "unmuted"
+        return (
+            f"Windows microphone endpoint is {state} (verified). "
+            "JARVIS internal capture pause and Gemini Live streaming were not changed."
+        )
+    raise ValueError(f"Unknown direct system-control action: {action}")
+
+
 def _detect_action(description: str) -> dict:
+    direct = _parse_direct_control(description)
+    if direct:
+        return direct
     from or_client import client
 
     available = ", ".join(sorted(ACTION_MAP.keys())) + \
@@ -592,9 +873,6 @@ def computer_settings(
     player=None,
     session_memory=None,
 ) -> str:
-    if not _PYAUTOGUI:
-        return "pyautogui is not installed. Run: pip install pyautogui"
-
     params      = parameters or {}
     raw_action  = params.get("action", "").strip()
     description = params.get("description", "").strip()
@@ -607,6 +885,39 @@ def computer_settings(
             value = detected.get("value")
 
     action = raw_action.lower().strip().replace(" ", "_").replace("-", "_")
+    parsed = _parse_direct_control(description)
+    if parsed and (
+        action in {"", "brightness", "volume", "microphone", "mic"}
+        or action not in {
+            "brightness_up", "brightness_down", "brightness_set", "brightness_get",
+            "volume_up", "volume_down", "volume_set", "volume_get", "volume_mute",
+            "volume_unmute", "microphone_get", "microphone_mute", "microphone_unmute",
+        }
+    ):
+        action = parsed["action"]
+        if value is None:
+            value = parsed["value"]
+
+    aliases = {
+        "mute": "volume_mute",
+        "unmute": "volume_unmute",
+        "toggle_mute": "volume_toggle_mute",
+        "get_volume": "volume_get",
+        "get_brightness": "brightness_get",
+        "increase_brightness": "brightness_up",
+        "decrease_brightness": "brightness_down",
+        "set_brightness": "brightness_set",
+        "brightness": "brightness_get",
+        "volume": "volume_get",
+        "increase_volume": "volume_up",
+        "decrease_volume": "volume_down",
+        "set_volume": "volume_set",
+        "mute_microphone": "microphone_mute",
+        "unmute_microphone": "microphone_unmute",
+        "microphone_status": "microphone_get",
+        "mic_status": "microphone_get",
+    }
+    action = aliases.get(action, action)
 
     if not action:
         return "No action could be determined."
@@ -624,6 +935,34 @@ def computer_settings(
         )
         if confirmation:
             return confirmation
+
+    if action.startswith(("brightness_", "volume_", "microphone_")) and _OS == "Windows":
+        try:
+            result = _run_direct_control(action, value)
+            print(f"[Settings] Verified {action}: {result}")
+            return result
+        except Exception as e:
+            print(f"[Settings] Direct control failed ({action}): {e}")
+            return f"Could not complete {action.replace('_', ' ')}: {e}"
+
+    if action.startswith(("brightness_", "volume_", "microphone_")):
+        legacy_action = {
+            "volume_unmute": "unmute",
+            "volume_toggle_mute": "toggle_mute",
+        }.get(action, action)
+        if action == "volume_set":
+            pass
+        elif legacy_action in ACTION_MAP:
+            try:
+                ACTION_MAP[legacy_action]()
+                return f"Done: {action} (verified endpoint status is unavailable on this platform)."
+            except Exception as e:
+                return f"Action failed ({action}): {e}"
+        else:
+            return f"{action.replace('_', ' ').capitalize()} is only supported through Windows endpoints."
+
+    if not _PYAUTOGUI:
+        return "pyautogui is not installed. Run: pip install pyautogui"
 
     if action == "volume_set":
         try:

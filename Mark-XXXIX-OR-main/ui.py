@@ -1402,10 +1402,10 @@ class MainWindow(QMainWindow):
         self._style_mute_btn()
         if self._muted:
             self._apply_state("MUTED")
-            self._log.append_log("SYS: Microphone muted.")
+            self._log.append_log("SYS: JARVIS internal microphone capture paused.")
         else:
             self._apply_state("LISTENING")
-            self._log.append_log("SYS: Microphone active.")
+            self._log.append_log("SYS: JARVIS internal microphone capture resumed.")
 
     def _style_mute_btn(self):
         if self._muted:

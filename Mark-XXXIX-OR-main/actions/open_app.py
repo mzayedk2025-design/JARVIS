@@ -82,10 +82,72 @@ def _is_running(app_name: str) -> bool:
     return False
 
 
+def _find_chrome_executable() -> str | None:
+    if platform.system() != "Windows":
+        return shutil.which("google-chrome") or shutil.which("chrome")
+
+    candidates = []
+    try:
+        import winreg
+
+        app_path = r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe"
+        registry_views = [winreg.KEY_READ]
+        for view_name in ("KEY_WOW64_64KEY", "KEY_WOW64_32KEY"):
+            view = getattr(winreg, view_name, 0)
+            if view:
+                registry_views.append(winreg.KEY_READ | view)
+
+        for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+            for access in registry_views:
+                try:
+                    with winreg.OpenKey(hive, app_path, 0, access) as key:
+                        value = winreg.QueryValue(key, None)
+                    match = re.search(
+                        r'"([^"]*chrome\.exe)"|([^\s"]*chrome\.exe)',
+                        str(value),
+                        flags=re.IGNORECASE,
+                    )
+                    if match:
+                        candidates.append(match.group(1) or match.group(2))
+                except OSError:
+                    continue
+    except ImportError:
+        pass
+
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    program_files = os.environ.get("PROGRAMFILES")
+    program_files_x86 = os.environ.get("PROGRAMFILES(X86)")
+    program_files_wow = os.environ.get("PROGRAMW6432")
+    for base in (local_app_data, program_files, program_files_x86, program_files_wow):
+        if base:
+            candidates.append(
+                os.path.join(base, "Google", "Chrome", "Application", "chrome.exe")
+            )
+
+    candidates.extend((shutil.which("chrome.exe"), shutil.which("chrome")))
+    for candidate in candidates:
+        if candidate:
+            expanded = os.path.expandvars(os.path.expanduser(candidate.strip().strip('"')))
+            if os.path.isfile(expanded):
+                print(f"[open_app] Chrome executable found: {expanded}")
+                return expanded
+    return None
+
+
 def _launch_windows(app_name: str) -> bool:
     try:
         if app_name.lower().startswith("ms-settings:"):
             os.startfile(app_name)
+        elif app_name.casefold() in {"chrome", "chrome.exe", "google chrome"}:
+            executable = _find_chrome_executable()
+            if not executable:
+                print("[open_app] Chrome executable was not found in registry, PATH, or standard install locations.")
+                return False
+            subprocess.Popen(
+                [executable],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
         else:
             subprocess.Popen(
                 [app_name],

@@ -2,9 +2,9 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from actions import computer_control, confirmation, file_controller, open_app, send_message
+from actions import computer_control, computer_settings, confirmation, file_controller, open_app, send_message
 from agent.executor import (
     AgentExecutor,
     ConfirmationRequired,
@@ -66,6 +66,7 @@ class ComputerControlTests(unittest.TestCase):
         with (
             patch.object(computer_control, "_get_os", return_value="windows"),
             patch.object(computer_control, "_paint_window", return_value=window),
+            patch.object(computer_control, "_activate_paint_window", return_value=None),
             patch.object(computer_control, "_active_window_title", return_value="Untitled - Paint"),
             patch.object(computer_control, "_find_paint_canvas", return_value=(100, 100, 800, 600)),
             patch.object(computer_control, "_paint_canvas_is_blank", side_effect=[True, False]),
@@ -85,6 +86,7 @@ class ComputerControlTests(unittest.TestCase):
         with (
             patch.object(computer_control, "_get_os", return_value="windows"),
             patch.object(computer_control, "_paint_window", return_value=window),
+            patch.object(computer_control, "_activate_paint_window", return_value=None),
             patch.object(computer_control, "_active_window_title", return_value="Untitled - Paint"),
             patch.object(computer_control, "_find_paint_canvas", return_value=(100, 100, 800, 600)),
             patch.object(computer_control, "_paint_canvas_is_blank", return_value=False),
@@ -111,6 +113,7 @@ class ComputerControlTests(unittest.TestCase):
         with (
             patch.object(computer_control, "_get_os", return_value="windows"),
             patch.object(computer_control, "_paint_window", return_value=window),
+            patch.object(computer_control, "_activate_paint_window", return_value=None),
             patch.object(computer_control, "_active_window_title", return_value="Untitled - Paint"),
             patch.object(computer_control, "_find_paint_canvas", return_value=(100, 100, 1000, 800)),
             patch.object(computer_control, "_select_paint_pencil", return_value=None),
@@ -136,6 +139,7 @@ class ComputerControlTests(unittest.TestCase):
         with (
             patch.object(computer_control, "_get_os", return_value="windows"),
             patch.object(computer_control, "_paint_window", return_value=window),
+            patch.object(computer_control, "_activate_paint_window", return_value=None),
             patch.object(computer_control, "_active_window_title", return_value="Untitled - Paint"),
             patch.object(computer_control, "_find_paint_canvas", return_value=(100, 100, 1000, 800)),
             patch.object(computer_control, "_select_paint_pencil", return_value=None),
@@ -246,19 +250,65 @@ class ComputerControlTests(unittest.TestCase):
         openrouter.assert_called_once()
         self.assertEqual(plan["_planner_provider"], "OpenRouter openrouter/free")
 
-    def test_gemini_503_outage_uses_local_fallback_and_executes_shapes(self):
+    def test_local_house_drawing_does_not_call_ai_planner(self):
         import numpy as np
 
         before = np.full((300, 500, 3), 255, dtype=np.uint8)
         after = before.copy()
         after[30:270, 100:400] = 0
         with (
+            patch.object(computer_control, "_generate_drawing_plan") as planner,
+            patch.object(computer_control.time, "sleep"),
+            patch.object(
+                computer_control,
+                "_prepare_paint_canvas",
+                return_value=((100, 100, 500, 300), None),
+            ),
+            patch.object(computer_control, "_select_paint_pencil", return_value=None),
+            patch.object(computer_control, "_select_paint_color", return_value=None),
+            patch.object(
+                computer_control,
+                "_capture_paint_canvas",
+                side_effect=[before, after],
+            ),
+            patch.object(
+                computer_control,
+                "_draw_path",
+                return_value="Drew a path with 5 points.",
+            ) as draw_path,
+        ):
+            result = computer_control._draw_paint_object("Draw a simple house in Paint.")
+
+        self.assertIn("Drew and verified", result)
+        self.assertIn("Local house drawing engine", result)
+        planner.assert_not_called()
+        self.assertGreater(draw_path.call_count, 1)
+
+    def test_local_car_drawing_skips_gemini_and_openrouter(self):
+        import numpy as np
+
+        before = np.full((300, 500, 3), 255, dtype=np.uint8)
+        after = before.copy()
+        after[30:270, 100:400] = 0
+        activity_log = []
+        player = SimpleNamespace(write_log=activity_log.append)
+        with (
             patch.object(
                 computer_control,
                 "_load_config",
-                return_value={"gemini_api_key": "test-key"},
+                return_value={
+                    "gemini_api_key": "test-key",
+                    "openrouter_api_key": "configured-key",
+                },
             ),
             patch("google.genai.Client") as client_class,
+            patch.object(
+                computer_control,
+                "_generate_openrouter_drawing_plan",
+                side_effect=RuntimeError(
+                    "authentication_error HTTP 401; response body: invalid key"
+                ),
+            ) as openrouter,
             patch.object(computer_control.time, "sleep"),
             patch.object(
                 computer_control,
@@ -280,14 +330,20 @@ class ComputerControlTests(unittest.TestCase):
             patch.object(computer_control.traceback, "print_exc"),
         ):
             client_class.return_value.models.generate_content.side_effect = (
-                RuntimeError("503 UNAVAILABLE: Gemini is at high demand")
+                RuntimeError("504 DEADLINE_EXCEEDED: Gemini timed out")
             )
-            result = computer_control._draw_paint_object("Draw a simple house in Paint.")
+            result = computer_control._draw_paint_object(
+                "Draw a car in Paint.",
+                player=player,
+            )
 
         self.assertIn("Drew and verified", result)
-        self.assertIn("Local house fallback", result)
-        self.assertEqual(client_class.return_value.models.generate_content.call_count, 3)
+        self.assertIn("Local car drawing engine", result)
+        self.assertEqual(client_class.return_value.models.generate_content.call_count, 0)
+        openrouter.assert_not_called()
         self.assertGreater(draw_path.call_count, 1)
+        self.assertFalse(any("504 DEADLINE_EXCEEDED" in message for message in activity_log))
+        self.assertFalse(any("authentication_error HTTP 401" in message for message in activity_log))
 
     def test_modification_planner_receives_session_and_requests_only_new_strokes(self):
         response_text = '{"operations":[{"type":"ellipse","points":[[0.2,0.3],[0.3,0.4]],"color":"yellow"}]}'
@@ -357,13 +413,10 @@ class ComputerControlTests(unittest.TestCase):
             result = computer_control._draw_paint_object("Add headlights to the car.")
 
         self.assertIn("Drew and verified modification", result)
-        self.assertEqual(draw_path.call_count, 1)
-        self.assertEqual(
-            generate.call_args.kwargs["drawing_session"]["subject"],
-            "car",
-        )
+        self.assertGreater(draw_path.call_count, 0)
+        generate.assert_not_called()
         updated_session = computer_control._get_drawing_session()
-        self.assertEqual(len(updated_session["operations"]), 2)
+        self.assertEqual(len(updated_session["operations"]), 3)
         self.assertEqual(updated_session["modifications"][-1]["request"], "Add headlights to the car.")
         self.assertEqual(updated_session["latest_request"], "Add headlights to the car.")
 
@@ -399,7 +452,7 @@ class ComputerControlTests(unittest.TestCase):
                     "AI drawing providers",
                     "Gemini 503 and OpenRouter unavailable",
                 ),
-            ),
+            ) as planner,
             patch.object(computer_control, "_select_paint_pencil", return_value=None),
             patch.object(computer_control, "_select_paint_color", return_value=None),
             patch.object(
@@ -415,6 +468,7 @@ class ComputerControlTests(unittest.TestCase):
         self.assertIn("Drew and verified modification", result)
         self.assertIn("local geometric modification fallback", result)
         self.assertEqual(draw_path.call_count, 2)
+        planner.assert_not_called()
         updated_session = computer_control._get_drawing_session()
         self.assertEqual(updated_session["modifications"][-1]["request"], "Add headlights to the car.")
 
@@ -513,16 +567,11 @@ class ComputerControlTests(unittest.TestCase):
             ]
 
         self.assertTrue(all(result.startswith("Drew and verified") for result in results))
-        self.assertEqual(generate.call_count, 6)
-        self.assertNotIn("drawing_session", generate.call_args_list[0].kwargs)
-        self.assertTrue(all(
-            "drawing_session" in call.kwargs
-            for call in generate.call_args_list[1:]
-        ))
-        self.assertEqual(draw_path.call_count, 7)
+        generate.assert_not_called()
+        self.assertGreater(draw_path.call_count, 0)
         session = computer_control._get_drawing_session()
         self.assertEqual(session["subject"], "car")
-        self.assertEqual(len(session["operations"]), 7)
+        self.assertGreater(len(session["operations"]), 7)
         self.assertEqual(len(session["modifications"]), 5)
         self.assertEqual(session["latest_request"], requests[-1])
 
@@ -585,6 +634,7 @@ class ComputerControlTests(unittest.TestCase):
             ("Draw a simple house in Paint.", "house"),
             ("Draw a car in Paint.", "car"),
             ("Draw a robot in Paint.", "robot"),
+            ("Draw a tree in Paint.", "tree"),
         )
         for request, expected_name in requests:
             with self.subTest(request=request):
@@ -594,7 +644,7 @@ class ComputerControlTests(unittest.TestCase):
                 self.assertEqual(name, expected_name)
                 self.assertGreaterEqual(
                     len(computer_control._validate_drawing_plan(plan)),
-                    8,
+                    5,
                 )
 
     def test_local_fallback_supports_more_geometric_subjects_and_edits(self):
@@ -602,6 +652,8 @@ class ComputerControlTests(unittest.TestCase):
             ("Draw a spaceship.", "spaceship"),
             ("Draw a mountain landscape.", "landscape"),
             ("Draw a tree.", "tree"),
+            ("Draw a building.", "building"),
+            ("Draw a road.", "road"),
             ("Draw a human face.", "face"),
             ("Draw a star.", "geometric shape"),
         )
@@ -623,18 +675,25 @@ class ComputerControlTests(unittest.TestCase):
             "modifications": [],
         }
         edits = (
-            ("Add windows to the car.", "windows"),
-            ("Add headlights to the car.", "headlights"),
-            ("Add a road underneath the car.", "road"),
-            ("Add trees beside the road.", "trees"),
+            "Add windows to the car.",
+            "Add headlights to the car.",
+            "Add a road underneath the car.",
+            "Add trees beside the road.",
+            "Add details to the car.",
         )
-        for request, expected_name in edits:
+        for request in edits:
             with self.subTest(request=request):
                 fallback = computer_control._fallback_drawing_plan(request, session)
                 self.assertIsNotNone(fallback)
                 name, plan = fallback
                 self.assertEqual(name, "geometric modification")
                 self.assertTrue(computer_control._validate_drawing_plan(plan))
+                if "trees" in request:
+                    self.assertEqual(len(plan["operations"]), 4)
+                    self.assertNotIn(
+                        "gray",
+                        [operation["color"] for operation in plan["operations"]],
+                    )
 
         recolor = computer_control._fallback_drawing_plan(
             "Change the car colour to red.",
@@ -647,9 +706,72 @@ class ComputerControlTests(unittest.TestCase):
             ["white", "red"],
         )
 
+        tree_operations = computer_control._fallback_feature_operations("tree")
+        edited_session = {
+            **session,
+            "operations": session["operations"] + tree_operations,
+            "modifications": [{
+                "request": "Add trees beside the road.",
+                "operation_count": len(tree_operations),
+            }],
+        }
+        removal = computer_control._fallback_drawing_plan(
+            "Remove the trees beside the road.",
+            edited_session,
+        )
+        self.assertIsNotNone(removal)
+        self.assertEqual(removal[0], "object removal")
+        self.assertEqual(len(removal[1]["operations"]), len(tree_operations))
+        self.assertTrue(all(item["color"] == "white" for item in removal[1]["operations"]))
+
+        added_car = computer_control._fallback_drawing_plan(
+            "Add a car to the scene.",
+            session,
+        )
+        self.assertIsNotNone(added_car)
+        self.assertEqual(added_car[0], "geometric modification")
+        self.assertTrue(computer_control._validate_drawing_plan(added_car[1]))
+        added_car_session = {
+            **session,
+            "operations": session["operations"] + added_car[1]["operations"],
+            "modifications": [{
+                "request": "Add a car to the scene.",
+                "operation_count": len(added_car[1]["operations"]),
+            }],
+        }
+        remove_added_car = computer_control._fallback_drawing_plan(
+            "Remove the added car.",
+            added_car_session,
+        )
+        self.assertIsNotNone(remove_added_car)
+        self.assertEqual(remove_added_car[0], "object removal")
+        self.assertEqual(
+            len(remove_added_car[1]["operations"]),
+            len(added_car[1]["operations"]),
+        )
+        self.assertTrue(
+            all(item["color"] == "white" for item in remove_added_car[1]["operations"])
+        )
+
+        reposition = computer_control._fallback_drawing_plan(
+            "Move the car left.",
+            edited_session,
+        )
+        self.assertIsNotNone(reposition)
+        self.assertEqual(reposition[0], "object transform")
+        self.assertTrue(computer_control._validate_drawing_plan(reposition[1]))
+        resize = computer_control._fallback_drawing_plan(
+            "Make the car bigger.",
+            edited_session,
+        )
+        self.assertIsNotNone(resize)
+        self.assertEqual(resize[0], "object transform")
+        self.assertTrue(computer_control._validate_drawing_plan(resize[1]))
+
     def test_drawing_intent_distinguishes_new_draws_and_follow_up_edits(self):
         self.assertFalse(computer_control.is_drawing_modification("Draw a car in Paint."))
         self.assertTrue(computer_control.is_drawing_modification("Add headlights to the car."))
+        self.assertTrue(computer_control.is_drawing_modification("Reposition the car to the left."))
         self.assertTrue(computer_control.is_drawing_modification("Undo the last change."))
         self.assertTrue(computer_control.is_drawing_modification("Clear the canvas."))
         self.assertTrue(
@@ -709,10 +831,10 @@ class ComputerControlTests(unittest.TestCase):
                     result = computer_control._draw_paint_object(request, player=player)
 
                 self.assertIn("Drew and verified", result)
-                self.assertIn(f"Local {fallback_name} fallback", result)
-                self.assertIn("Gemini request timed out", result)
+                self.assertIn(f"Local {fallback_name} drawing engine", result)
+                self.assertNotIn("Gemini request timed out", result)
                 self.assertGreater(draw_path.call_count, 1)
-                self.assertTrue(any("planner failure" in item for item in activity_log))
+                self.assertFalse(any("planner failure" in item for item in activity_log))
 
     def test_duplicate_paint_draw_is_rejected_while_another_is_running(self):
         self.assertTrue(computer_control._PAINT_DRAWING_LOCK.acquire(blocking=False))
@@ -766,17 +888,11 @@ class ComputerControlTests(unittest.TestCase):
     def test_general_drawing_reports_success_only_after_visible_canvas_change(self):
         import numpy as np
 
-        plan = {
-            "operations": [
-                {"type": "rectangle", "points": [[0.2, 0.2], [0.8, 0.8]], "color": "black"},
-                {"type": "ellipse", "points": [[0.4, 0.3], [0.6, 0.5]], "color": "red"},
-            ]
-        }
         before = np.full((300, 500, 3), 255, dtype=np.uint8)
         after = before.copy()
         after[30:270, 100:400] = 0
         with (
-            patch.object(computer_control, "_generate_drawing_plan", return_value=plan),
+            patch.object(computer_control, "_generate_drawing_plan") as planner,
             patch.object(computer_control, "_prepare_paint_canvas", return_value=((100, 100, 500, 300), None)),
             patch.object(computer_control, "_select_paint_pencil", return_value=None),
             patch.object(computer_control, "_select_paint_color", return_value=None) as select_color,
@@ -787,15 +903,13 @@ class ComputerControlTests(unittest.TestCase):
             result = computer_control._draw_paint_object("a colorful house")
 
         self.assertIn("Drew and verified a colorful house", result)
-        self.assertEqual(draw_path.call_count, 2)
-        self.assertEqual(
-            [call.args[0] for call in select_color.call_args_list],
-            ["black", "red"],
-        )
+        self.assertGreater(draw_path.call_count, 2)
+        planner.assert_not_called()
+        self.assertIn("black", [call.args[0] for call in select_color.call_args_list])
         session = computer_control._get_drawing_session()
         self.assertEqual(session["application"], "Paint")
         self.assertEqual(session["canvas_dimensions"], {"width": 500, "height": 300})
-        self.assertEqual(len(session["operations"]), 2)
+        self.assertGreater(len(session["operations"]), 2)
         self.assertEqual(session["latest_request"], "a colorful house")
 
     def test_general_drawing_does_not_claim_success_without_canvas_changes(self):
@@ -851,7 +965,164 @@ class ComputerControlTests(unittest.TestCase):
             )
 
         self.assertEqual(result, "Drew and verified a house.")
-        draw.assert_called_once_with("a house", player=None)
+        draw.assert_called_once_with("a house", player=None, save_path=None)
+
+    def test_draw_object_action_passes_requested_png_path(self):
+        destination = "C:\\Users\\tester\\Desktop\\robot.png"
+        with patch.object(
+            computer_control,
+            "_draw_paint_object",
+            return_value="Drew and verified a robot.",
+        ) as draw:
+            result = computer_control.computer_control(
+                {
+                    "action": "draw_object",
+                    "description": "a robot",
+                    "save_path": destination,
+                }
+            )
+
+        self.assertIn("verified", result)
+        draw.assert_called_once_with(
+            "a robot",
+            player=None,
+            save_path=destination,
+        )
+
+
+class DrawingProviderTests(unittest.TestCase):
+    def test_kroki_posts_mermaid_and_validates_png(self):
+        from actions import drawing_providers
+
+        png = b"\x89PNG\r\n\x1a\nimage"
+        response = SimpleNamespace(
+            status_code=200,
+            ok=True,
+            content=png,
+            text="",
+        )
+        with patch.object(drawing_providers.requests, "post", return_value=response) as post:
+            result = drawing_providers.render_kroki_diagram(
+                "flowchart TD\n  A --> B",
+                endpoint="https://kroki.example",
+            )
+
+        self.assertEqual(result, png)
+        post.assert_called_once()
+        self.assertEqual(post.call_args.args[0], "https://kroki.example/mermaid/png")
+        self.assertEqual(post.call_args.kwargs["data"], b"flowchart TD\n  A --> B")
+
+    def test_unconfigured_image_providers_make_no_network_request(self):
+        from actions import drawing_providers
+
+        with (
+            patch.dict("os.environ", {}, clear=True),
+            patch.object(drawing_providers.requests, "get") as get,
+            patch.object(drawing_providers.requests, "post") as post,
+        ):
+            for settings in (
+                {"provider": "pollinations"},
+                {"provider": "cloudflare"},
+            ):
+                with self.subTest(provider=settings["provider"]):
+                    with self.assertRaises(drawing_providers.DrawingProviderError):
+                        drawing_providers.generate_image("original artwork", settings)
+
+        get.assert_not_called()
+        post.assert_not_called()
+
+    def test_diagram_source_uses_mermaid_and_sanitizes_label(self):
+        diagram_type, source = computer_control._diagram_source(
+            "Create a flowchart for [review]\nthen publish",
+            "flowchart",
+        )
+
+        self.assertEqual(diagram_type, "mermaid")
+        self.assertIn("flowchart TD", source)
+        self.assertNotIn("[review]", source)
+        self.assertNotIn("\nthen publish", source)
+
+    def test_generated_paint_assets_do_not_overwrite_existing_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            original = Path(directory) / "drawing_paint.png"
+            original.write_bytes(b"existing")
+
+            next_path = computer_control._unique_sibling_path(original)
+
+            self.assertEqual(next_path.name, "drawing_paint_1.png")
+            self.assertEqual(original.read_bytes(), b"existing")
+
+    def test_paint_canvas_is_not_used_when_focus_activation_fails(self):
+        window = SimpleNamespace(_hWnd=123)
+        with (
+            patch.object(computer_control, "_get_os", return_value="windows"),
+            patch.object(computer_control, "_require_pyautogui"),
+            patch.object(computer_control, "_paint_window", return_value=window),
+            patch.object(
+                computer_control,
+                "_activate_paint_window",
+                return_value="SetForegroundWindow did not activate Paint.",
+            ),
+            patch.object(computer_control, "_find_paint_canvas") as find_canvas,
+        ):
+            canvas, error = computer_control._prepare_paint_canvas()
+
+        self.assertIsNone(canvas)
+        self.assertIn("did not activate Paint", error)
+        find_canvas.assert_not_called()
+
+    def test_foreground_activation_verifies_actual_active_hwnd(self):
+        import sys
+        import types
+
+        win32api = types.ModuleType("win32api")
+        win32api.GetCurrentThreadId = Mock(return_value=10)
+        win32con = types.ModuleType("win32con")
+        win32con.SW_RESTORE = 9
+        win32con.SW_MAXIMIZE = 3
+        win32con.GA_ROOT = 2
+        win32gui = types.ModuleType("win32gui")
+        win32gui.IsWindow = Mock(return_value=True)
+        win32gui.IsWindowVisible = Mock(return_value=True)
+        win32gui.ShowWindow = Mock()
+        win32gui.GetWindowText = Mock(side_effect=lambda hwnd: "Untitled - Paint" if hwnd == 100 else "Other")
+        win32gui.IsIconic = Mock(return_value=False)
+        win32gui.GetForegroundWindow = Mock(return_value=200)
+        win32gui.BringWindowToTop = Mock()
+        win32gui.SetForegroundWindow = Mock(return_value=0)
+        win32gui.GetAncestor = Mock(side_effect=lambda hwnd, _flag: hwnd)
+        win32process = types.ModuleType("win32process")
+        win32process.GetWindowThreadProcessId = Mock(return_value=(20, 30))
+        win32process.AttachThreadInput = Mock()
+        psutil = types.ModuleType("psutil")
+        psutil.Error = RuntimeError
+        psutil.Process = Mock(return_value=SimpleNamespace(name=lambda: "mspaint.exe"))
+        pywinauto = types.ModuleType("pywinauto")
+        desktop = Mock()
+        desktop.window.return_value.set_focus.side_effect = RuntimeError("focus denied")
+        pywinauto.Desktop = Mock(return_value=desktop)
+        ticks = iter(range(20))
+
+        modules = {
+            "win32api": win32api,
+            "win32con": win32con,
+            "win32gui": win32gui,
+            "win32process": win32process,
+            "psutil": psutil,
+            "pywinauto": pywinauto,
+        }
+        with (
+            patch.dict(sys.modules, modules),
+            patch.object(computer_control.time, "monotonic", side_effect=lambda: next(ticks)),
+            patch.object(computer_control.time, "sleep"),
+        ):
+            error = computer_control._activate_paint_window(
+                SimpleNamespace(_hWnd=100)
+            )
+
+        self.assertIsNotNone(error)
+        self.assertIn("did not activate Paint HWND 100", error)
+        win32gui.SetForegroundWindow.assert_called_once_with(100)
 
 
 class AppLauncherTests(unittest.TestCase):
@@ -896,21 +1167,42 @@ class FolderOpeningTests(unittest.TestCase):
 
 
 class OpenRouterRetryTests(unittest.TestCase):
-    def test_temporary_http_failures_retry_with_bounded_timeout(self):
+    @classmethod
+    def setUpClass(cls):
         import json
 
         config_path = Path(__file__).resolve().parents[1] / "config" / "api_keys.json"
         try:
             config = json.loads(config_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
-            self.skipTest("OpenRouter configuration is unavailable.")
+            raise unittest.SkipTest("OpenRouter configuration is unavailable.")
         if not config.get("openrouter_api_key"):
-            self.skipTest("OpenRouter is not configured.")
+            raise unittest.SkipTest("OpenRouter is not configured.")
 
         import or_client
 
-        client = or_client.OpenRouterClient.__new__(or_client.OpenRouterClient)
-        client._headers = {}
+        cls.or_client = or_client
+
+    def test_api_key_loader_reads_configured_key_without_exposing_it(self):
+        self.assertTrue(self.or_client._load_api_key())
+
+    def setUp(self):
+        self.or_client._unavailable_models.discard(self.or_client.FREE_ROUTER)
+        self.or_client._rate_limited.pop(self.or_client.FREE_ROUTER, None)
+        self.client = self.or_client.OpenRouterClient.__new__(
+            self.or_client.OpenRouterClient
+        )
+        self.client._headers = {}
+
+    def tearDown(self):
+        self.or_client._unavailable_models.discard(self.or_client.FREE_ROUTER)
+        self.or_client._rate_limited.pop(self.or_client.FREE_ROUTER, None)
+
+    def test_temporary_http_failures_retry_with_bounded_timeout(self):
+        time_mock = SimpleNamespace(
+            time=self.or_client.time.time,
+            sleep=Mock(),
+        )
         responses = [
             SimpleNamespace(status_code=503, text="temporary outage", headers={}),
             SimpleNamespace(
@@ -928,11 +1220,11 @@ class OpenRouterRetryTests(unittest.TestCase):
             ),
         ]
         with (
-            patch.object(or_client.requests, "post", side_effect=responses) as post,
-            patch.object(or_client.time, "sleep") as sleep,
+            patch.object(self.or_client.requests, "post", side_effect=responses) as post,
+            patch.object(self.or_client, "time", time_mock),
         ):
-            result = client._call(
-                or_client.FREE_ROUTER,
+            result = self.client._call(
+                self.or_client.FREE_ROUTER,
                 [{"role": "user", "content": "test"}],
                 timeout=7,
                 max_retries=3,
@@ -944,8 +1236,119 @@ class OpenRouterRetryTests(unittest.TestCase):
             [call.kwargs["timeout"] for call in post.call_args_list],
             [7, 7, 7],
         )
-        self.assertEqual([call.args[0] for call in sleep.call_args_list], [1, 3])
+        self.assertEqual(
+            [call.args[0] for call in time_mock.sleep.call_args_list],
+            [1, 3],
+        )
 
+    def test_authentication_and_unavailable_model_fail_without_retries(self):
+        permanent_failures = (
+            (401, "authentication_error", "invalid API key"),
+            (404, "model_unavailable", "model not found"),
+        )
+        for status_code, category, response_body in permanent_failures:
+            with self.subTest(status=status_code):
+                response = SimpleNamespace(
+                    status_code=status_code,
+                    text=response_body,
+                    headers={},
+                )
+                with patch.object(
+                    self.or_client.requests,
+                    "post",
+                    return_value=response,
+                ) as post:
+                    with self.assertRaises(
+                        self.or_client.OpenRouterRequestError
+                    ) as raised:
+                        self.client._call(
+                            self.or_client.FREE_ROUTER,
+                            [{"role": "user", "content": "test"}],
+                            max_retries=3,
+                        )
+
+                self.assertEqual(raised.exception.category, category)
+                self.assertEqual(raised.exception.status_code, status_code)
+                self.assertIn(response_body, str(raised.exception))
+                post.assert_called_once()
+
+    def test_network_failure_is_distinguished_and_bounded(self):
+        with (
+            patch.object(
+                self.or_client.requests,
+                "post",
+                side_effect=self.or_client.requests.exceptions.ConnectionError("offline"),
+            ) as post,
+            patch.object(self.or_client.time, "sleep") as sleep,
+        ):
+            with self.assertRaises(self.or_client.OpenRouterRequestError) as raised:
+                self.client._call(
+                    self.or_client.FREE_ROUTER,
+                    [{"role": "user", "content": "test"}],
+                    max_retries=2,
+                )
+
+        self.assertEqual(raised.exception.category, "network_failure")
+        self.assertIn("offline", str(raised.exception))
+        self.assertEqual(post.call_count, 2)
+        sleep.assert_called_once_with(1)
+
+    def test_daily_free_quota_429_is_not_retried_and_obeys_reset_header(self):
+        now = 1_800_000_000.0
+        reset_at = now + 86_400
+        response = SimpleNamespace(
+            status_code=429,
+            text="Rate limit exceeded: free-models-per-day",
+            headers={
+                "X-RateLimit-Limit": "50",
+                "X-RateLimit-Remaining": "0",
+                "X-RateLimit-Reset": str(reset_at),
+            },
+        )
+        with (
+            patch.object(self.or_client.time, "time", return_value=now),
+            patch.object(self.or_client.requests, "post", return_value=response) as post,
+            patch.object(self.or_client.time, "sleep") as sleep,
+        ):
+            with self.assertRaises(self.or_client.OpenRouterRequestError) as raised:
+                self.client._call(
+                    self.or_client.FREE_ROUTER,
+                    [{"role": "user", "content": "test"}],
+                    max_retries=3,
+                )
+
+            self.assertEqual(
+                self.or_client._rate_limited[self.or_client.FREE_ROUTER],
+                reset_at,
+            )
+            post.assert_called_once()
+            sleep.assert_not_called()
+            self.assertIn("no retry will be attempted", str(raised.exception))
+            self.assertIn("UTC", str(raised.exception))
+
+    def test_rate_limit_with_reset_in_future_is_suppressed_without_sleeping(self):
+        now = 1_800_000_000.0
+        reset_at = now + 120
+        response = SimpleNamespace(
+            status_code=429,
+            text="Rate limit exceeded",
+            headers={"X-RateLimit-Reset": str(reset_at)},
+        )
+        with (
+            patch.object(self.or_client.time, "time", return_value=now),
+            patch.object(self.or_client.requests, "post", return_value=response) as post,
+            patch.object(self.or_client.time, "sleep") as sleep,
+        ):
+            with self.assertRaises(self.or_client.OpenRouterRequestError) as raised:
+                self.client._call(
+                    self.or_client.FREE_ROUTER,
+                    [{"role": "user", "content": "test"}],
+                    max_retries=3,
+                )
+
+        self.assertIn("requests are suppressed", str(raised.exception))
+        post.assert_called_once()
+        sleep.assert_not_called()
 
 class ConfirmationTests(unittest.TestCase):
     def setUp(self):
@@ -1132,6 +1535,136 @@ class ConfirmationTests(unittest.TestCase):
             "Confirmation required",
             confirmation.require_confirmation("send_message", second),
         )
+
+
+class WindowsSystemControlTests(unittest.TestCase):
+    def test_direct_language_mapping_does_not_need_ai(self):
+        examples = {
+            "Increase brightness": ("brightness_up", 10),
+            "Decrease brightness": ("brightness_down", 10),
+            "Set brightness to 50%": ("brightness_set", 50),
+            "Set brightness to maximum": ("brightness_set", 100),
+            "Increase brightness by 20%": ("brightness_up", 20),
+            "Set volume to minimum": ("volume_set", 0),
+            "Set volume to 30%": ("volume_set", 30),
+            "Mute microphone": ("microphone_mute", None),
+            "Check microphone status": ("microphone_get", None),
+        }
+        for request, expected in examples.items():
+            with self.subTest(request=request):
+                result = computer_settings._parse_direct_control(request)
+                self.assertEqual((result["action"], result["value"]), expected)
+
+    def test_windows_volume_helper_sets_and_reads_back_actual_scalar(self):
+        import types
+
+        class Endpoint:
+            volume = 0.25
+            muted = False
+
+            def SetMasterVolumeLevelScalar(self, value, _event):
+                self.volume = value
+
+            def GetMasterVolumeLevelScalar(self):
+                return self.volume
+
+            def GetMute(self):
+                return self.muted
+
+            def SetMute(self, value, _event):
+                self.muted = bool(value)
+
+        endpoint = Endpoint()
+        comtypes_mock = types.SimpleNamespace(
+            CoInitialize=Mock(), CoUninitialize=Mock()
+        )
+        with (
+            patch.dict("sys.modules", {"comtypes": comtypes_mock}),
+            patch.object(computer_settings, "_windows_audio_endpoint", return_value=endpoint),
+        ):
+            result = computer_settings._windows_audio_control("set", 30)
+            self.assertEqual(result["volume"], 30)
+            mute_result = computer_settings._windows_audio_control("mute", True)
+
+        self.assertTrue(mute_result["muted"])
+        self.assertEqual(mute_result["volume"], 30)
+        self.assertEqual(comtypes_mock.CoInitialize.call_count, 2)
+        self.assertEqual(comtypes_mock.CoUninitialize.call_count, 2)
+
+    def test_verified_direct_volume_action_does_not_require_pyautogui(self):
+        with (
+            patch.object(computer_settings, "_OS", "Windows"),
+            patch.object(computer_settings, "_PYAUTOGUI", False),
+            patch.object(
+                computer_settings,
+                "_windows_audio_control",
+                return_value={"volume": 30, "muted": False},
+            ) as audio_control,
+        ):
+            result = computer_settings.computer_settings({
+                "action": "volume_set",
+                "value": "30",
+            })
+
+        self.assertIn("30%", result)
+        self.assertIn("verified", result)
+        audio_control.assert_called_once_with("set", 30)
+
+    def test_direct_brightness_action_reports_unsupported_hardware(self):
+        with (
+            patch.object(computer_settings, "_OS", "Windows"),
+            patch.object(computer_settings, "_PYAUTOGUI", False),
+            patch.dict("sys.modules", {"or_client": None}),
+            patch.object(
+                computer_settings,
+                "_windows_brightness",
+                return_value={"supported": False, "brightness": None},
+            ),
+        ):
+            result = computer_settings.computer_settings({
+                "description": "Set brightness to 50%",
+            })
+
+        self.assertIn("not exposed by this display", result)
+        self.assertIn("external monitors", result)
+
+    def test_brightness_at_device_limit_is_not_reported_as_changed(self):
+        with (
+            patch.object(computer_settings, "_OS", "Windows"),
+            patch.object(
+                computer_settings,
+                "_windows_brightness",
+                return_value={
+                    "supported": True,
+                    "brightness": 100,
+                    "previous": 100,
+                },
+            ),
+        ):
+            result = computer_settings._run_direct_control("brightness_up")
+
+        self.assertIn("already at maximum", result)
+        self.assertIn("no change was needed", result)
+
+    def test_microphone_control_is_separate_from_jarvis_internal_capture(self):
+        player = SimpleNamespace(write_log=Mock(), muted=False)
+        with (
+            patch.object(computer_settings, "_OS", "Windows"),
+            patch.object(computer_settings, "_PYAUTOGUI", False),
+            patch.object(
+                computer_settings,
+                "_windows_audio_control",
+                return_value={"volume": 100, "muted": True},
+            ) as audio_control,
+        ):
+            result = computer_settings.computer_settings({
+                "description": "Mute microphone",
+            }, player=player)
+
+        audio_control.assert_called_once_with("mute", True, capture=True)
+        self.assertIn("Windows microphone endpoint is muted", result)
+        self.assertIn("Gemini Live streaming were not changed", result)
+        self.assertFalse(player.muted)
 
 
 if __name__ == "__main__":

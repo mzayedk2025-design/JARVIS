@@ -8,6 +8,7 @@ duckduckgo-search
 playwright          
 pyautogui
 pyperclip
+pypdf
 pygetwindow       
 opencv-python
 numpy<2.5
