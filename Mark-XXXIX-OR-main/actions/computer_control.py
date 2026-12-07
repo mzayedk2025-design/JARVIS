@@ -428,20 +428,28 @@ def _observe_screen(question: str = "Describe the current desktop and active app
     return f"Active window: {_active_window_title()}\n{description}"
 
 
-def _paint_window():
+def _paint_windows():
     try:
         import pygetwindow
         import win32gui
-        windows = [
+        return [
             window for window in pygetwindow.getAllWindows()
             if window.title and "paint" in window.title.casefold()
             and getattr(window, "_hWnd", 0)
             and win32gui.IsWindow(window._hWnd)
             and win32gui.IsWindowVisible(window._hWnd)
         ]
-        return windows[0] if windows else None
     except (ImportError, OSError):
-        return None
+        return []
+
+
+def _paint_window(title_hint: str | None = None):
+    windows = _paint_windows()
+    if title_hint:
+        hint = Path(title_hint).stem.casefold()
+        matching = [window for window in windows if hint in window.title.casefold()]
+        return matching[0] if matching else None
+    return windows[0] if windows else None
 
 
 def _activate_paint_window(window) -> str | None:
@@ -2187,7 +2195,11 @@ def _diagram_source(description: str, diagram_type: str) -> tuple[str, str]:
     return "mermaid", source
 
 
-def _drawing_output_path(description: str, requested: str | None = None) -> Path:
+def _drawing_output_path(
+    description: str,
+    requested: str | None = None,
+    default_directory: Path | None = None,
+) -> Path:
     if requested:
         path = Path(requested).expanduser()
         if path.suffix.casefold() != ".png":
@@ -2196,7 +2208,7 @@ def _drawing_output_path(description: str, requested: str | None = None) -> Path
         safe_name = re.sub(r"[^A-Za-z0-9_-]+", "_", description).strip("_")
         safe_name = (safe_name[:48] or "drawing").casefold()
         filename = f"jarvis_{safe_name}_{time.strftime('%Y%m%d_%H%M%S')}.png"
-        path = get_desktop_path() / "JARVIS_Drawings" / filename
+        path = (default_directory or get_desktop_path() / "JARVIS_Drawings") / filename
     path = path.resolve()
     if path.exists():
         raise FileExistsError(f"Refusing to overwrite existing drawing: {path}")
@@ -2235,15 +2247,93 @@ def _fit_image_to_paint_canvas(
         image.load()
         fitted = image.convert("RGBA")
     fitted.thumbnail(canvas_size, Image.Resampling.LANCZOS)
-    background = Image.new("RGB", canvas_size, "white")
-    x = (canvas_size[0] - fitted.width) // 2
-    y = (canvas_size[1] - fitted.height) // 2
-    background.paste(fitted, (x, y), fitted)
-    background.save(target, format="PNG")
+    fitted.convert("RGB").save(target, format="PNG")
+
+
+def _capture_paint_window(window):
+    import numpy as np
+
+    screenshot = np.asarray(pyautogui.screenshot())
+    left = max(0, int(window.left))
+    top = max(0, int(window.top))
+    right = min(screenshot.shape[1], int(window.left + window.width))
+    bottom = min(screenshot.shape[0], int(window.top + window.height))
+    if right <= left or bottom <= top:
+        return None
+    return screenshot[top:bottom, left:right].copy(), (left, top)
+
+
+def _match_paint_image(source: Path, screenshot):
+    import cv2
+    import numpy as np
+    from PIL import Image
+
+    if screenshot is None or screenshot.size == 0:
+        return 0.0, None
+
+    with Image.open(source) as image:
+        image.load()
+        source_rgb = np.asarray(image.convert("RGB"))
+
+    height, width = screenshot.shape[:2]
+    reduction = min(1.0, 480 / max(width, height))
+    search_width = max(1, round(width * reduction))
+    search_height = max(1, round(height * reduction))
+    search_rgb = cv2.resize(
+        screenshot,
+        (search_width, search_height),
+        interpolation=cv2.INTER_AREA,
+    )
+    source_width = max(1, round(source_rgb.shape[1] * reduction))
+    source_height = max(1, round(source_rgb.shape[0] * reduction))
+    source_small = cv2.resize(
+        source_rgb,
+        (source_width, source_height),
+        interpolation=cv2.INTER_AREA,
+    )
+    search_gray = cv2.cvtColor(search_rgb, cv2.COLOR_RGB2GRAY)
+    source_gray = cv2.cvtColor(source_small, cv2.COLOR_RGB2GRAY)
+
+    best_score = -1.0
+    best_bounds = None
+    for scale in (0.55, 0.7, 0.85, 1.0, 1.15, 1.3):
+        template_width = round(source_width * scale)
+        template_height = round(source_height * scale)
+        if (
+            template_width < 32
+            or template_height < 32
+            or template_width > search_width
+            or template_height > search_height
+        ):
+            continue
+        template = cv2.resize(
+            source_gray,
+            (template_width, template_height),
+            interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_CUBIC,
+        )
+        matches = cv2.matchTemplate(
+            search_gray,
+            template,
+            cv2.TM_CCOEFF_NORMED,
+        )
+        _, score, _, location = cv2.minMaxLoc(matches)
+        if score > best_score:
+            best_score = float(score)
+            left = round(location[0] / reduction)
+            top = round(location[1] / reduction)
+            matched_width = round(template_width / reduction)
+            matched_height = round(template_height / reduction)
+            best_bounds = (
+                left,
+                top,
+                matched_width,
+                matched_height,
+            )
+    return max(0.0, best_score), best_bounds
 
 
 def _open_image_in_paint(image_path: Path, description: str, player=None) -> str:
-    _drawing_status(player, f"Preparing to import {image_path.name} into Paint.")
+    _drawing_status(player, f"Paint import started for {image_path.name}.")
     canvas, error = _prepare_paint_canvas()
     if error:
         return f"Image was saved to {image_path}, but Paint could not be prepared: {error}"
@@ -2253,7 +2343,7 @@ def _open_image_in_paint(image_path: Path, description: str, player=None) -> str
             "No existing content was replaced; open a blank Paint canvas and retry."
         )
 
-    left, top, width, height = canvas
+    _, _, width, height = canvas
     fitted_path = _unique_sibling_path(
         image_path.with_name(f"{image_path.stem}_paint.png")
     )
@@ -2266,7 +2356,13 @@ def _open_image_in_paint(image_path: Path, description: str, player=None) -> str
             fitted_path,
             (width, height),
         )
-        before = _capture_paint_canvas(canvas)
+    except Exception as exc:
+        return (
+            f"Image was saved to {image_path}, but Paint's import image could not be "
+            f"prepared ({type(exc).__name__}: {exc})."
+        )
+
+    try:
         pyautogui.hotkey("ctrl", "o")
         time.sleep(0.7)
         opened_with_uia = False
@@ -2294,44 +2390,98 @@ def _open_image_in_paint(image_path: Path, description: str, player=None) -> str
             else:
                 pyautogui.write(str(fitted_path), interval=0.01)
             pyautogui.press("enter")
-
-        deadline = time.monotonic() + 15
-        updated_canvas = None
-        while time.monotonic() < deadline:
-            window = _paint_window()
-            if window:
-                focus_error = _activate_paint_window(window)
-                if focus_error:
-                    time.sleep(0.2)
-                    continue
-                updated_canvas = _find_paint_canvas()
-                if updated_canvas:
-                    image = _capture_paint_canvas(updated_canvas)
-                    if (
-                        _canvas_changed_pixel_count(before, image) >= 100
-                        and _canvas_ink_pixel_count(image) >= 100
-                    ):
-                        break
-            time.sleep(0.25)
-        else:
-            return (
-                f"Image was saved to {image_path}, but Paint did not visibly load it; "
-                "canvas verification failed."
-            )
-
-        from PIL import Image
-        Image.fromarray(image).save(screenshot_path, format="PNG")
-        _store_drawing_session(None)
-        return (
-            f"Imported and verified {description} in Paint. Image saved to {image_path}; "
-            f"Paint-fitted PNG: {fitted_path}; canvas screenshot: {screenshot_path} "
-            f"({updated_canvas[2]}x{updated_canvas[3]} visible canvas)."
-        )
     except Exception as exc:
         return (
-            f"Image was saved to {image_path}, but Paint import failed "
+            f"Paint import failed while opening {fitted_path.name} "
             f"({type(exc).__name__}: {exc})."
         )
+
+    deadline = time.monotonic() + 15
+    best_score = 0.0
+    best_title = ""
+    verified = None
+    last_focus_error = None
+    while time.monotonic() < deadline:
+        windows = _paint_windows()
+        windows.sort(
+            key=lambda window: image_path.stem.casefold()
+            not in window.title.casefold()
+        )
+        for window in windows:
+            title = str(getattr(window, "title", "")).strip()
+            focus_error = _activate_paint_window(window)
+            if focus_error:
+                last_focus_error = focus_error
+                continue
+            capture = _capture_paint_window(window)
+            if capture is None:
+                continue
+            screenshot, window_origin = capture
+            score, bounds = _match_paint_image(fitted_path, screenshot)
+            if score > best_score:
+                best_score = score
+                best_title = title
+            if score >= 0.72 and bounds:
+                window_left, window_top = window_origin
+                image_left, image_top, image_width, image_height = bounds
+                verified = (
+                    screenshot[
+                        image_top:image_top + image_height,
+                        image_left:image_left + image_width,
+                    ].copy(),
+                    (window_left, window_top, image_left, image_top),
+                    (image_width, image_height),
+                    title,
+                    score,
+                )
+                break
+        if verified:
+            break
+        time.sleep(0.25)
+
+    if not verified:
+        titled_window = _paint_window(image_path.name)
+        if titled_window:
+            return (
+                f"Paint opened {image_path.name}, but visual verification could not "
+                f"match the image content (best match score {best_score:.2f}). "
+                "The import may have succeeded; verification is inconclusive, so "
+                "success is not reported."
+            )
+        detail = (
+            f"Best image match score: {best_score:.2f}. "
+            f"Last Paint window inspected: {best_title or 'none'}."
+        )
+        if last_focus_error:
+            detail += f" Paint focus issue: {last_focus_error}"
+        return (
+            f"Paint did not visually display {image_path.name}; import could not be "
+            f"verified. {detail}"
+        )
+
+    from PIL import Image
+    matched_image, _, matched_size, matched_title, score = verified
+    try:
+        Image.fromarray(matched_image).save(screenshot_path, format="PNG")
+    except Exception as exc:
+        return (
+            f"Paint visibly displays {image_path.name} (visual match {score:.2f}), "
+            f"but its verification screenshot could not be saved "
+            f"({type(exc).__name__}: {exc})."
+        )
+    _store_drawing_session(None)
+    _drawing_status(
+        player,
+        f"Final verification completed: image content matched in Paint "
+        f"(score {score:.2f}, {matched_size[0]}x{matched_size[1]}).",
+    )
+    return (
+        f"Imported and visually verified {description} in Paint "
+        f"(image match {score:.2f}, window {matched_title or 'Paint'}). "
+        f"Image saved to {image_path}; fitted PNG: {fitted_path}; "
+        f"Paint image screenshot: {screenshot_path} "
+        f"({matched_size[0]}x{matched_size[1]} visible image)."
+    )
 
 
 def _render_diagram_in_paint(
@@ -2370,12 +2520,39 @@ def _generate_and_import_artwork(
         "logo, or copyrighted design. Subject: "
         + description.strip()
     )
+    selected_provider = str(settings.get("provider", "cloudflare")).strip()
+    provider_label = (
+        "Cloudflare Workers AI"
+        if selected_provider.casefold() == "cloudflare"
+        else selected_provider
+    )
+    _drawing_status(player, f"Provider selected: {provider_label}.")
     image_data, provider = generate_image(prompt, settings)
-    output_path = _drawing_output_path(description, save_path)
+    _drawing_status(player, f"Image received from {provider}; validating image data.")
+    output_path = _drawing_output_path(
+        description,
+        save_path,
+        default_directory=_BASE / "generated_drawings",
+    )
     from PIL import Image
     image = Image.open(io.BytesIO(image_data))
     image.load()
-    image.convert("RGB").save(output_path, format="PNG")
+    generated = image.convert("RGBA")
+    output_width = int(settings.get("width", 1024))
+    output_height = int(settings.get("height", 1024))
+    generated.thumbnail(
+        (output_width, output_height),
+        Image.Resampling.LANCZOS,
+    )
+    output_canvas = Image.new("RGB", (output_width, output_height), "white")
+    offset = (
+        (output_width - generated.width) // 2,
+        (output_height - generated.height) // 2,
+    )
+    output_canvas.paste(generated, offset, generated)
+    output_canvas.save(output_path, format="PNG")
+    with Image.open(output_path) as saved:
+        saved.verify()
     _drawing_status(player, f"{provider} artwork saved to {output_path}.")
     return _open_image_in_paint(output_path, description, player)
 
@@ -2389,25 +2566,36 @@ def _save_verified_canvas(after, save_path: str | None) -> str | None:
         return f"PNG save failed ({type(exc).__name__}: {exc})"
 
 
+def _is_restricted_armored_character_request(description: str) -> bool:
+    lowered = description.casefold()
+    if re.search(r"\b(?:iron\s*man|tony\s+stark|avengers|marvel)\b", lowered):
+        return True
+    red_and_gold = re.search(
+        r"\bred(?:\s*-\s*and\s*-\s*|\s+and\s+|\s*-\s*)gold\b",
+        lowered,
+    )
+    armor = re.search(r"\barmou?red\b", lowered)
+    hero = re.search(r"\b(?:superhero|super\s+hero)\b", lowered)
+    reactor = re.search(r"\b(?:chest\s+)?reactor\b", lowered)
+    signature_details = re.search(r"\b(?:helmet|glowing\s+eyes|eye\s+slits)\b", lowered)
+    return bool(red_and_gold and armor and hero and reactor and signature_details)
+
+
 def _draw_paint_object(
     description: str,
     player=None,
     save_path: str | None = None,
 ) -> str:
     if not isinstance(description, str) or not description.strip():
-        error = "Drawing plan generation failed: no drawing subject was provided."
+        error = "Drawing request rejected: no drawing subject was provided."
         _drawing_status(player, error)
         return error
     description = description.strip()
-    if re.search(
-        r"\b(?:iron\s*man|tony\s+stark|avengers|marvel)\b",
-        description,
-        re.IGNORECASE,
-    ):
+    if _is_restricted_armored_character_request(description):
         return (
-            "I can’t create or reproduce that copyrighted character. "
-            "Request an original armored character with distinct, non-franchise design "
-            "details instead."
+            "I can’t generate a design that closely reproduces a recognizable copyrighted "
+            "armored character. Request a substantially distinct original design with a "
+            "different armor palette, silhouette, and chest motif."
         )
     session = _get_drawing_session()
     if is_drawing_modification(description, has_session=bool(session)):
@@ -2433,9 +2621,6 @@ def _draw_paint_object(
         )
 
     fallback = _fallback_drawing_plan(description)
-    fallback_name = None
-    error_detail = None
-    planner_provider = None
     if fallback:
         fallback_name, raw_plan = fallback
         _drawing_status(
@@ -2453,61 +2638,24 @@ def _draw_paint_object(
         plan_source = f"Local {fallback_name} drawing engine"
     else:
         image_settings = _load_config().get("image_generation", {})
-        if isinstance(image_settings, dict) and image_settings.get("provider"):
-            try:
-                result = _generate_and_import_artwork(
-                    description,
-                    image_settings,
-                    save_path=save_path,
-                    player=player,
-                )
-            except Exception as exc:
-                from actions.drawing_providers import DrawingProviderError
-                if not isinstance(exc, DrawingProviderError):
-                    _drawing_status(
-                        player,
-                        f"Image generation/import failed: {type(exc).__name__}: {exc}",
-                    )
-                    return (
-                        f"Image generation/import failed "
-                        f"({type(exc).__name__}: {exc})."
-                    )
-                _drawing_status(
-                    player,
-                    f"Configured image provider unavailable: {exc}; trying vector planner.",
-                )
-            else:
-                return result
-
-        stage = "AI planning request"
+        if not isinstance(image_settings, dict):
+            image_settings = {}
+        image_settings = dict(image_settings)
+        image_settings.setdefault("provider", "cloudflare")
         try:
+            _drawing_status(player, "Complex artwork routed to configured image generation.")
+            return _generate_and_import_artwork(
+                description,
+                image_settings,
+                save_path=save_path,
+                player=player,
+            )
+        except Exception as exc:
             _drawing_status(
                 player,
-                f"No local template matched; requesting one drawing plan from "
-                f"Gemini {DRAWING_PLAN_MODEL}, then OpenRouter if configured.",
+                f"Image generation/import failed: {type(exc).__name__}: {exc}",
             )
-            raw_plan = _generate_drawing_plan(description)
-            planner_provider = raw_plan.get(
-                "_planner_provider",
-                f"Gemini {DRAWING_PLAN_MODEL}",
-            )
-            _drawing_status(
-                player,
-                f"{planner_provider} response received; drawing-plan validation started.",
-            )
-            stage = f"{planner_provider} plan validation"
-            operations = _validate_drawing_plan(raw_plan)
-        except Exception as e:
-            stage = getattr(e, "stage", stage)
-            error_detail = f"{type(e).__name__}: {e}"
-            _drawing_status(player, f"{stage} failed: {error_detail}")
-            print(f"[PaintDrawing] {stage} failed for {description!r}: {error_detail}")
-            traceback.print_exc()
-            return (
-                f"Drawing planning failed during {stage}: {error_detail}; "
-                "no local template is available for this subject."
-            )
-        plan_source = f"AI plan from {planner_provider}"
+            return f"Image generation/import failed ({type(exc).__name__}: {exc})."
     _drawing_status(
         player,
         f"{plan_source} validated: {len(operations)} operations.",
@@ -2579,7 +2727,6 @@ def _draw_paint_object(
         result = (
             f"Drew and verified {description} in Paint "
             f"({len(operations)} operations; {changed_pixels} changed pixels; {plan_source}"
-            + (f" after planner failure: {error_detail}" if error_detail else "")
             + (f"; PNG saved to {saved_path}" if saved_path else "")
             + ")."
         )

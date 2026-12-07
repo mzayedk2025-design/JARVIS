@@ -16,6 +16,14 @@ class DrawingProviderError(RuntimeError):
     pass
 
 
+_CLOUDFLARE_DEFAULT_MODEL = "@cf/black-forest-labs/flux-1-schnell"
+_CLOUDFLARE_QUALITY_STEPS = {
+    "draft": 2,
+    "standard": 4,
+    "high": 8,
+}
+
+
 def _validate_image(data: bytes, provider: str) -> bytes:
     if not data:
         raise DrawingProviderError(f"{provider} returned an empty image.")
@@ -28,6 +36,160 @@ def _validate_image(data: bytes, provider: str) -> bytes:
     ):
         raise DrawingProviderError(f"{provider} returned an unsupported image format.")
     return data
+
+
+def _cloudflare_settings(settings: dict) -> tuple[str, str, str, int, int, int]:
+    account_id = str(
+        os.environ.get("CLOUDFLARE_ACCOUNT_ID")
+        or settings.get("account_id")
+        or ""
+    ).strip()
+    api_token = str(
+        os.environ.get("CLOUDFLARE_API_TOKEN")
+        or settings.get("api_token")
+        or ""
+    ).strip()
+    model = str(
+        os.environ.get("CLOUDFLARE_IMAGE_MODEL")
+        or settings.get("model")
+        or _CLOUDFLARE_DEFAULT_MODEL
+    ).strip()
+    if not account_id or not api_token:
+        raise DrawingProviderError(
+            "Cloudflare Workers AI is not configured. Set CLOUDFLARE_ACCOUNT_ID "
+            "and CLOUDFLARE_API_TOKEN in the environment, or add account_id and "
+            "api_token under image_generation in config/api_keys.json. "
+            "No image request was sent."
+        )
+    if not model or len(model) > 160 or not model.startswith("@cf/"):
+        raise DrawingProviderError(
+            "CLOUDFLARE_IMAGE_MODEL must be a Cloudflare model ID beginning with '@cf/'."
+        )
+
+    quality = str(settings.get("quality", "standard")).casefold().strip()
+    if quality not in _CLOUDFLARE_QUALITY_STEPS:
+        raise DrawingProviderError(
+            "Cloudflare image quality must be draft, standard, or high."
+        )
+    steps = settings.get("steps", _CLOUDFLARE_QUALITY_STEPS[quality])
+    if isinstance(steps, bool) or not isinstance(steps, int) or not 1 <= steps <= 8:
+        raise DrawingProviderError("FLUX.1 schnell steps must be an integer from 1 to 8.")
+
+    dimensions = []
+    for key in ("width", "height"):
+        value = settings.get(key, 1024)
+        if isinstance(value, bool):
+            raise DrawingProviderError(
+                f"Cloudflare output {key} must be an integer from 256 to 2048."
+            )
+        try:
+            dimension = int(value)
+        except (TypeError, ValueError) as exc:
+            raise DrawingProviderError(
+                f"Cloudflare output {key} must be an integer from 256 to 2048."
+            ) from exc
+        if dimension < 256 or dimension > 2048 or str(value).strip() != str(dimension):
+            raise DrawingProviderError(
+                f"Cloudflare output {key} must be an integer from 256 to 2048."
+            )
+        dimensions.append(dimension)
+    return account_id, api_token, model, steps, dimensions[0], dimensions[1]
+
+
+def generate_cloudflare_image(
+    prompt: str,
+    settings: dict,
+    timeout: float = 90,
+) -> tuple[bytes, str]:
+    if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 2048:
+        raise DrawingProviderError("Image prompt must contain 1–2048 characters.")
+    if not isinstance(settings, dict):
+        raise DrawingProviderError("Cloudflare Workers AI settings are invalid.")
+
+    account_id, api_token, model, steps, _, _ = _cloudflare_settings(settings)
+    endpoint = (
+        "https://api.cloudflare.com/client/v4/accounts/"
+        f"{quote(account_id, safe='')}/ai/run/{quote(model, safe='@/-')}"
+    )
+    request_body = {"prompt": prompt.strip(), "steps": steps}
+
+    print(f"[DrawingProvider] Cloudflare API request started with model {model}.")
+    response = None
+    for attempt in range(2):
+        try:
+            response = requests.post(
+                endpoint,
+                json=request_body,
+                headers={"Authorization": f"Bearer {api_token}"},
+                timeout=timeout,
+            )
+        except requests.Timeout as exc:
+            raise DrawingProviderError(
+                "Cloudflare image generation timed out. No automatic retry was made "
+                "to avoid duplicate usage."
+            ) from exc
+        except requests.ConnectionError as exc:
+            raise DrawingProviderError(
+                "Cloudflare image generation could not connect. No automatic retry was made."
+            ) from exc
+        except requests.RequestException as exc:
+            raise DrawingProviderError(
+                f"Cloudflare image request failed ({type(exc).__name__}); "
+                "credentials were not logged."
+            ) from exc
+
+        status = response.status_code
+        if status == 401:
+            raise DrawingProviderError(
+                "Cloudflare rejected the API token (HTTP 401). Check that the token "
+                "is valid and has Workers AI access. The token was not logged."
+            )
+        if status == 403:
+            raise DrawingProviderError(
+                "Cloudflare denied this request (HTTP 403). Check account access, "
+                "token permissions, and model availability. The token was not logged."
+            )
+        if status == 429:
+            retry_after = response.headers.get("Retry-After")
+            reset_note = f" Retry-After: {retry_after}." if retry_after else ""
+            raise DrawingProviderError(
+                "Cloudflare rate limit or daily neuron quota reached (HTTP 429). "
+                "The request was not retried; check the dashboard and wait for quota reset."
+                + reset_note
+            )
+        if status in {500, 502, 503, 504} and attempt == 0:
+            time.sleep(0.5)
+            continue
+        if status >= 500:
+            raise DrawingProviderError(
+                f"Cloudflare Workers AI is temporarily unavailable (HTTP {status}); "
+                "the request was not retried further."
+            )
+        if not response.ok:
+            raise DrawingProviderError(
+                f"Cloudflare Workers AI rejected the image request (HTTP {status})."
+            )
+        break
+
+    if response is None:
+        raise DrawingProviderError("Cloudflare did not return an image response.")
+
+    content_type = response.headers.get("Content-Type", "").casefold()
+    if content_type.startswith("image/"):
+        image_data = response.content
+    else:
+        try:
+            payload = response.json()
+            result = payload.get("result", payload)
+            image_b64 = result["image"]
+            image_data = base64.b64decode(image_b64, validate=True)
+        except (ValueError, KeyError, TypeError) as exc:
+            raise DrawingProviderError(
+                f"Cloudflare returned an invalid image response ({type(exc).__name__})."
+            ) from exc
+    validated_image = _validate_image(image_data, "Cloudflare Workers AI")
+    print("[DrawingProvider] Image received and validated.")
+    return validated_image, "Cloudflare Workers AI"
 
 
 def render_kroki_diagram(
@@ -93,6 +255,9 @@ def generate_image(prompt: str, settings: dict) -> tuple[bytes, str]:
     if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 2048:
         raise DrawingProviderError("Image prompt must contain 1–2048 characters.")
 
+    if provider == "cloudflare":
+        return generate_cloudflare_image(prompt, settings)
+
     if provider == "pollinations":
         api_key = settings.get("api_key") or os.environ.get("POLLINATIONS_API_KEY")
         if not api_key:
@@ -128,45 +293,4 @@ def generate_image(prompt: str, settings: dict) -> tuple[bytes, str]:
             )
         return _validate_image(response.content, "Pollinations"), provider
 
-    account_id = str(settings.get("account_id") or os.environ.get(
-        "CLOUDFLARE_ACCOUNT_ID", ""
-    )).strip()
-    api_token = str(settings.get("api_token") or os.environ.get(
-        "CLOUDFLARE_API_TOKEN", ""
-    )).strip()
-    if not account_id or not api_token:
-        raise DrawingProviderError(
-            "Cloudflare Workers AI is not enabled: configure an account ID and API "
-            "token. Cloudflare usage may be billable; no request was sent."
-        )
-    model = str(
-        settings.get("model", "@cf/black-forest-labs/flux-1-schnell")
-    ).strip()
-    endpoint = (
-        "https://api.cloudflare.com/client/v4/accounts/"
-        f"{quote(account_id, safe='')}/ai/run/{quote(model, safe='@/-')}"
-    )
-    try:
-        response = requests.post(
-            endpoint,
-            json={"prompt": prompt},
-            headers={"Authorization": f"Bearer {api_token}"},
-            timeout=90,
-        )
-    except requests.RequestException as exc:
-        raise DrawingProviderError(
-            f"Cloudflare Workers AI request failed: {type(exc).__name__}: {exc}"
-        ) from exc
-    if not response.ok:
-        raise DrawingProviderError(
-            f"Cloudflare Workers AI returned HTTP {response.status_code}: "
-            f"{response.text[:300]}"
-        )
-    try:
-        image_b64 = response.json()["result"]["image"]
-        image_data = base64.b64decode(image_b64, validate=True)
-    except (ValueError, KeyError, TypeError) as exc:
-        raise DrawingProviderError(
-            f"Cloudflare Workers AI returned an invalid image response: {exc}"
-        ) from exc
-    return _validate_image(image_data, "Cloudflare Workers AI"), provider
+    raise DrawingProviderError(f"Image provider {provider!r} is not implemented.")

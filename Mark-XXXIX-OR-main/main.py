@@ -57,6 +57,7 @@ CHUNK_SIZE          = 1024
 INPUT_QUEUE_SIZE    = 20
 PLAYBACK_QUEUE_SIZE = 48
 PLAYBACK_BATCH_BYTES = RECEIVE_SAMPLE_RATE * CHANNELS * 2 // 10
+FINALIZED_AUDIO_COMMAND_GRACE_SECONDS = 30
 _PLAYBACK_TURN_END = object()
 _PLAYBACK_INTERRUPTED = object()
 STARTUP_GREETING = (
@@ -65,26 +66,47 @@ STARTUP_GREETING = (
 )
 
 
-def _is_english_transcription(text: str, language_code: str | None = None) -> bool:
+def _latin_script_ratio(text: str) -> float:
     letters = [
         char for char in text
         if unicodedata.category(char).startswith("L")
     ]
     if not letters:
-        return False
-    # Transcript text is authoritative; Live API language metadata can be wrong.
+        return 0.0
     latin_letters = sum(
         "LATIN" in unicodedata.name(char, "")
         for char in letters
     )
-    return latin_letters / len(letters) >= 0.8
+    return latin_letters / len(letters)
+
+
+def _is_english_transcription(text: str, language_code: str | None = None) -> bool:
+    # Transcript text is authoritative; Live API language metadata can be wrong.
+    return _latin_script_ratio(text) >= 0.8
 
 
 def _is_drawing_request(text: str) -> bool:
+    if not isinstance(text, str) or not text.strip():
+        return False
     if re.search(r"\b(?:python|code|program|script)\b", text, re.IGNORECASE):
         return False
+    has_visual_subject = re.search(
+        r"\b(?:image|picture|illustration|artwork|drawing|painting|scene|portrait|"
+        r"landscape|character|hero|superhero|robot|city|house|building|car|tree|"
+        r"spaceship|ship|creature|diagram|flowchart|logo|icon)\b",
+        text,
+        re.IGNORECASE,
+    )
     return bool(
         re.search(r"\b(?:draw|sketch|illustrate)\b", text, re.IGNORECASE)
+        or (
+            has_visual_subject
+            and re.search(
+                r"\b(?:generate|create|make|render|design|paint)\b",
+                text,
+                re.IGNORECASE,
+            )
+        )
         or re.search(
             r"\b(?:create|make)\s+(?:me\s+)?(?:a|an)\s+"
             r"(?:drawing|picture|sketch|illustration)\b",
@@ -454,9 +476,11 @@ TOOL_DECLARATIONS = [
         "description": (
             "Controls the active Windows desktop: type Unicode/multiline text, use keyboard shortcuts, "
             "click/double/right-click, move/drag/draw, scroll, inspect windows, capture/observe screenshots, "
-            "and locate UI elements. For any natural-language drawing request, use draw_object with the "
-            "requested subject; predictable objects use local structured geometry without AI, diagrams "
-            "use Kroki, and complex artwork may use an explicitly configured image provider. It verifies "
+            "and locate UI elements. For draw, sketch, illustrate, or generate/create/render/design "
+            "requests for visual artwork, use draw_object and pass the complete finalized user request "
+            "unchanged; predictable objects use local structured geometry without AI, diagrams "
+            "use Kroki, and complex artwork uses Cloudflare Workers AI directly without Gemini/OpenRouter "
+            "drawing plans. It verifies "
             "Paint foreground focus and visible canvas changes before reporting success, and accepts an "
             "optional save_path for a PNG. It also applies incremental edits without redrawing unchanged "
             "parts. Never claim an image was imported or saved without verification."
@@ -474,7 +498,7 @@ TOOL_DECLARATIONS = [
                 "amount":      {"type": "INTEGER", "description": "Scroll amount (default: 3)"},
                 "seconds":     {"type": "NUMBER",  "description": "Seconds to wait"},
                 "title":       {"type": "STRING",  "description": "Window title for focus_window"},
-                "description": {"type": "STRING", "description": "Natural-language subject for draw_object; UI element description for screen_find/screen_click"},
+                "description": {"type": "STRING", "description": "Complete finalized user request for draw_object; UI element description for screen_find/screen_click"},
                 "type":        {"type": "STRING",  "description": "Data type for random_data"},
                 "field":       {"type": "STRING",  "description": "Field for user_data: name|email|city"},
                 "clear_first": {"type": "BOOLEAN", "description": "Clear field before typing (default: true)"},
@@ -652,7 +676,11 @@ class JarvisLive:
         self._is_speaking   = False
         self._speaking_lock = threading.Lock()
         self._unreliable_audio_input = False
+        self._audio_command_state_lock = threading.Lock()
+        self._accepted_audio_command_pending = False
+        self._accepted_audio_command_at = 0.0
         self._audio_generation = 0
+        self._input_audio_chunks = 0
         self._input_audio_drops = 0
         self._microphone_ready = None
         self._playback_ready = None
@@ -667,23 +695,113 @@ class JarvisLive:
         self._consumed_drawing_sequence = 0
         self.ui.on_text_command = self._on_text_command
 
-    def _record_latest_user_request(self, text: str) -> None:
+    def _record_latest_user_request(self, text: str, source: str = "input") -> None:
+        request = text.strip() if isinstance(text, str) else ""
         with self._user_request_lock:
             self._user_request_sequence += 1
-            self._latest_user_request = text.strip() or None
+            self._latest_user_request = request or None
+            sequence = self._user_request_sequence
+        if request and _is_english_transcription(request) and _is_drawing_request(request):
+            message = (
+                f"[JARVIS Drawing] Request received ({source}); intent identified; "
+                f"description finalized at sequence {sequence}: {request}"
+            )
+            print(message)
+            self.ui.write_log(
+                f"Drawing: Request received; intent identified; description finalized: {request}"
+            )
 
     def _peek_latest_user_request(self) -> str | None:
         with self._user_request_lock:
             return self._latest_user_request
 
-    def _claim_latest_drawing_request(self) -> str | None:
+    def _set_unreliable_audio_input(self, value: bool) -> bool:
+        with self._audio_command_state_lock:
+            if value and self._has_pending_audio_command_locked():
+                return False
+            self._unreliable_audio_input = value
+            return True
+
+    def _has_pending_audio_command_locked(self) -> bool:
+        if not self._accepted_audio_command_pending:
+            return False
+        if (
+            time.monotonic() - self._accepted_audio_command_at
+            > FINALIZED_AUDIO_COMMAND_GRACE_SECONDS
+        ):
+            self._accepted_audio_command_pending = False
+            return False
+        return True
+
+    def _has_pending_audio_command(self) -> bool:
+        with self._audio_command_state_lock:
+            return self._has_pending_audio_command_locked()
+
+    def _mark_audio_command_finalized(self) -> None:
+        with self._audio_command_state_lock:
+            self._unreliable_audio_input = False
+            self._accepted_audio_command_pending = True
+            self._accepted_audio_command_at = time.monotonic()
+
+    def _clear_pending_audio_command(self) -> None:
+        with self._audio_command_state_lock:
+            self._accepted_audio_command_pending = False
+
+    def _audio_input_is_unreliable(self) -> bool:
+        with self._audio_command_state_lock:
+            return self._unreliable_audio_input
+
+    def _accept_finalized_voice_command(
+        self,
+        text: str,
+        language_code: str | None,
+    ) -> None:
+        self._record_latest_user_request(text, source="voice")
+        self._mark_audio_command_finalized()
+        language = (language_code or "und").split("-", 1)[0].casefold()
+        print(
+            "[JARVIS Audio] Command finalized and accepted "
+            f"(chars={len(text)}, language={language}, "
+            f"latin_ratio={_latin_script_ratio(text):.2f})."
+        )
+        if language != "und" and language != "en":
+            print(
+                "[JARVIS Audio] Language metadata disagrees with the finalized "
+                "Latin-script text; text validation was used."
+            )
+
+    def _claim_latest_drawing_request(
+        self,
+        proposed_description: str | None = None,
+    ) -> str | None:
         with self._user_request_lock:
             request = self._latest_user_request
             sequence = self._user_request_sequence
-            is_new_drawing = _is_drawing_request(request or "")
+            used_tool_description = False
+            if request is None and isinstance(proposed_description, str):
+                proposed_description = proposed_description.strip()
+                if proposed_description and _is_english_transcription(proposed_description):
+                    request = proposed_description
+                    used_tool_description = True
+                    self._user_request_sequence += 1
+                    sequence = self._user_request_sequence
+                    self._latest_user_request = request
+                    print(
+                        "[JARVIS Drawing] Request received from the current drawing tool "
+                        "call; intent identified; finalized English description accepted "
+                        "because no user-text state was recorded."
+                    )
+                    self.ui.write_log(
+                        "Drawing: Request received from drawing tool; intent identified; "
+                        f"description finalized: {request}"
+                    )
+            is_new_drawing = _is_english_transcription(request or "") and (
+                used_tool_description or _is_drawing_request(request or "")
+            )
             active_session = has_active_drawing_session()
             is_modification = (
                 active_session
+                and _is_english_transcription(request or "")
                 and is_drawing_modification(request or "", has_session=True)
             )
             if (
@@ -698,8 +816,9 @@ class JarvisLive:
     def _on_text_command(self, text: str):
         if not self._loop or not self.session:
             return
-        self._unreliable_audio_input = False
-        self._record_latest_user_request(text)
+        self._set_unreliable_audio_input(False)
+        self._mark_audio_command_finalized()
+        self._record_latest_user_request(text, source="typed")
         from actions.confirmation import note_user_turn, update_user_turn_text
         note_user_turn(text)
         update_user_turn_text(text)
@@ -715,6 +834,7 @@ class JarvisLive:
         with self._speaking_lock:
             self._is_speaking = value
         if value:
+            self._discard_pending_input_audio()
             self.ui.set_state("SPEAKING")
         elif not self.ui.muted:
             self.ui.set_state("LISTENING")
@@ -784,10 +904,16 @@ ENGLISH LANGUAGE POLICY:
 """)
         parts.append("""
 DRAWING POLICY:
-- For any request to draw an object or scene in Paint, call computer_control with action
-  draw_object and pass the requested subject in description.
+- Treat requests to draw, sketch, illustrate, or generate/create/render/design visual artwork
+  as drawing requests. Call computer_control with action draw_object, and pass the complete,
+  latest finalized English user request unchanged in description.
+- A status follow-up such as "Tell me when it's done" is not a new drawing request. Do not
+  start another drawing unless the user asks for new or modified visual content.
 - Use local structured geometry for predictable drawings; do not make AI planning requests for them.
-  Use Kroki for diagrams and only use image generation if a provider is explicitly configured.
+  Use Kroki for diagrams and route complex art directly to Cloudflare Workers AI. Never use Gemini
+  or OpenRouter to plan artwork when this image-generation path is available.
+- If CLOUDFLARE_ACCOUNT_ID or CLOUDFLARE_API_TOKEN is missing, report the exact missing
+  configuration and make no generation request; do not claim success or fall back to a planner.
 - The tool verifies actual Paint focus and canvas changes. If a PNG is requested, pass save_path
   and report success only after the saved file is verified.
 - When a Paint drawing session is active, route follow-up requests to add, change, move, remove,
@@ -822,9 +948,16 @@ DRAWING POLICY:
         name = fc.name
         args = dict(fc.args or {})
 
-        if self._unreliable_audio_input:
+        if (
+            self._audio_input_is_unreliable()
+            and not self._has_pending_audio_command()
+        ):
             self.ui.write_log(
                 "SYS: Command paused because speech was not recognized as English."
+            )
+            print(
+                "[JARVIS Audio] Command rejected: no finalized English transcript "
+                "is available for the current tool request."
             )
             if not self.ui.muted:
                 self.ui.set_state("LISTENING")
@@ -858,7 +991,10 @@ DRAWING POLICY:
             and str(args.get("action", "")).casefold() == "draw_object"
         )
         if is_agent_drawing or is_direct_drawing:
-            drawing_request = self._claim_latest_drawing_request()
+            proposed = args.get("description", "") if is_direct_drawing else args.get("goal", "")
+            drawing_request = self._claim_latest_drawing_request(
+                str(proposed) if proposed else None
+            )
             if not drawing_request:
                 latest_request = self._peek_latest_user_request()
                 if is_drawing_modification(latest_request or ""):
@@ -880,7 +1016,6 @@ DRAWING POLICY:
                     name=name,
                     response={"result": error},
                 )
-            proposed = args.get("description", "") if is_direct_drawing else args.get("goal", "")
             if proposed and str(proposed).strip().casefold() != drawing_request.casefold():
                 print(
                     "[JARVIS] Replacing stale drawing subject "
@@ -891,7 +1026,7 @@ DRAWING POLICY:
             else:
                 args["goal"] = drawing_request
 
-        print(f"[JARVIS] 🔧 {name}  {args}")
+        print(f"[JARVIS] Command execution started: {name}")
         self.ui.set_state("THINKING")
         if name == "save_memory":
             category = args.get("category", "notes")
@@ -1028,7 +1163,7 @@ DRAWING POLICY:
             if not self.ui.muted:
                 self.ui.set_state("LISTENING")
 
-        print(f"[JARVIS] 📤 {name} → {str(result)[:80]}")
+        print(f"[JARVIS] Command execution completed: {name}")
 
         return types.FunctionResponse(
             id=fc.id, name=name,
@@ -1038,6 +1173,11 @@ DRAWING POLICY:
     async def _send_realtime(self):
         while True:
             msg = await self.out_queue.get()
+            with self._speaking_lock:
+                assistant_speaking = self._is_speaking
+            if assistant_speaking or self._startup_greeting_in_progress:
+                self._input_audio_drops += 1
+                continue
             await self.session.send_realtime_input(media=msg)
 
     async def _wait_for_audio_ready(self):
@@ -1089,20 +1229,48 @@ DRAWING POLICY:
     def _enqueue_input_audio(self, data: bytes) -> None:
         if self.out_queue is None:
             return
+        self._input_audio_chunks += 1
+        if self._input_audio_chunks == 1 or self._input_audio_chunks % 100 == 0:
+            print(
+                f"[JARVIS Audio] Audio chunks received: {self._input_audio_chunks}; "
+                f"queued={self.out_queue.qsize()}."
+            )
         message = {"data": data, "mime_type": "audio/pcm"}
         try:
             self.out_queue.put_nowait(message)
         except asyncio.QueueFull:
             try:
                 self.out_queue.get_nowait()
+                self._input_audio_drops += 1
             except asyncio.QueueEmpty:
                 pass
             try:
                 self.out_queue.put_nowait(message)
             except asyncio.QueueFull:
                 self._input_audio_drops += 1
-                if self._input_audio_drops % 100 == 1:
-                    print("[JARVIS] ⚠️ Input audio queue is full; dropping stale audio.")
+                if self._input_audio_drops % 10 == 1:
+                    print(
+                        "[JARVIS Audio] Input queue overflow; discarded stale audio "
+                        f"(drops={self._input_audio_drops})."
+                    )
+
+    def _discard_pending_input_audio(self) -> int:
+        if self.out_queue is None:
+            return 0
+        discarded = 0
+        while True:
+            try:
+                self.out_queue.get_nowait()
+                discarded += 1
+            except asyncio.QueueEmpty:
+                break
+        if discarded:
+            self._input_audio_drops += discarded
+            print(
+                "[JARVIS Audio] Discarded queued microphone chunks after assistant "
+                f"speech started (chunks={discarded}, total_drops={self._input_audio_drops})."
+            )
+        return discarded
 
     def _discard_pending_audio(self) -> None:
         if self.audio_in_queue is None:
@@ -1114,10 +1282,12 @@ DRAWING POLICY:
                 break
 
     async def _listen_audio(self):
-        print("[JARVIS] 🎤 Mic started")
+        print("[JARVIS Audio] Audio input started.")
         loop = asyncio.get_event_loop()
 
         def callback(indata, frames, time_info, status):
+            if status:
+                print(f"[JARVIS Audio] Input stream status: {status}")
             with self._speaking_lock:
                 jarvis_speaking = self._is_speaking
             if (
@@ -1136,7 +1306,11 @@ DRAWING POLICY:
                 blocksize=CHUNK_SIZE,
                 callback=callback,
             ):
-                print("[JARVIS] 🎤 Mic stream open")
+                print(
+                    "[JARVIS Audio] Microphone stream open "
+                    f"(rate={SEND_SAMPLE_RATE}Hz, channels={CHANNELS}, "
+                    f"block={CHUNK_SIZE} samples)."
+                )
                 if self._microphone_ready is not None:
                     self._microphone_ready.set()
                 while True:
@@ -1146,13 +1320,15 @@ DRAWING POLICY:
             raise
 
     async def _receive_audio(self):
-        print("[JARVIS] 👂 Recv started")
+        print("[JARVIS Audio] Live audio response receiver started.")
         out_text = ""
         in_text = ""
         input_turn_noted = False
         input_transcription_seen = False
         input_transcription_accepted = False
         input_transcription_rejected = False
+        input_transcription_ignored = False
+        input_language_code = None
         output_transcription_rejected = False
 
         try:
@@ -1190,45 +1366,127 @@ DRAWING POLICY:
                                 elif transcription.finished is not False:
                                     output_transcription_rejected = True
 
-                        if sc.input_transcription and sc.input_transcription.text:
+                        if sc.input_transcription:
                             transcription = sc.input_transcription
                             txt = (transcription.text or "").strip()
                             if txt:
-                                if not input_transcription_seen:
-                                    self._unreliable_audio_input = False
-                                    self._record_latest_user_request("")
+                                input_language_code = getattr(
+                                    transcription,
+                                    "language_code",
+                                    None,
+                                )
+                                confidence = getattr(
+                                    transcription,
+                                    "confidence",
+                                    getattr(transcription, "confidence_score", None),
+                                )
+                                confidence_log = (
+                                    f"{confidence:.2f}"
+                                    if isinstance(confidence, (int, float))
+                                    else "unavailable"
+                                )
                                 input_transcription_seen = True
-                                if transcription.finished is not False and _is_english_transcription(
-                                    txt, transcription.language_code
-                                ):
+                                print(
+                                    "[JARVIS Audio] Transcription received "
+                                    f"(chars={len(txt)}, accumulated={len(in_text)}, "
+                                    f"finished={transcription.finished is not False}, "
+                                    f"language={input_language_code or 'und'}, "
+                                    f"confidence={confidence_log})."
+                                )
+                                if input_transcription_accepted:
+                                    print(
+                                        "[JARVIS Audio] Ignored a delayed transcription "
+                                        "after command finalization."
+                                    )
+                                else:
                                     in_text = _merge_transcription(in_text, txt)
-                                    input_transcription_accepted = True
-                                    input_transcription_rejected = False
-                                    self._unreliable_audio_input = False
-                                    self._record_latest_user_request(in_text)
-                                    language = (transcription.language_code or "").split("-", 1)[0].casefold()
-                                    if language and language != "en":
+                                    if transcription.finished is False:
                                         print(
-                                            "[JARVIS] ⚠️ Ignoring conflicting transcript language "
-                                            f"metadata {transcription.language_code!r}; Latin-script "
-                                            "English text was accepted."
+                                            "[JARVIS Audio] Partial transcript buffered; "
+                                            "language validation deferred."
                                         )
-                                    from actions.confirmation import note_user_turn, update_user_turn_text
-                                    if not input_turn_noted:
-                                        note_user_turn(in_text)
-                                        input_turn_noted = True
-                                    else:
-                                        update_user_turn_text(in_text)
-                                elif transcription.finished is not False and not input_transcription_accepted:
-                                    input_transcription_rejected = True
-                                    self._unreliable_audio_input = True
-                                    from actions.confirmation import update_user_turn_text
-                                    update_user_turn_text("")
+                                    elif _is_english_transcription(in_text):
+                                        input_transcription_accepted = True
+                                        input_transcription_rejected = False
+                                        input_transcription_ignored = False
+                                        self._accept_finalized_voice_command(
+                                            in_text,
+                                            input_language_code,
+                                        )
+                                        from actions.confirmation import note_user_turn, update_user_turn_text
+                                        if not input_turn_noted:
+                                            note_user_turn(in_text)
+                                            input_turn_noted = True
+                                        else:
+                                            update_user_turn_text(in_text)
+                                    elif transcription.finished is not False:
+                                        if not self._set_unreliable_audio_input(True):
+                                            input_transcription_ignored = True
+                                            input_transcription_rejected = False
+                                            in_text = ""
+                                            print(
+                                                "[JARVIS Audio] Ignored an unrelated rejected "
+                                                "transcription while a finalized command is "
+                                                "awaiting tool execution."
+                                            )
+                                        else:
+                                            input_transcription_rejected = True
+                                            self._record_latest_user_request("")
+                                            print(
+                                                "[JARVIS Audio] Command rejected: finalized "
+                                                "utterance has insufficient Latin-script text "
+                                                f"(ratio={_latin_script_ratio(in_text):.2f})."
+                                            )
+                                        if input_transcription_rejected:
+                                            from actions.confirmation import update_user_turn_text
+                                            update_user_turn_text("")
 
                         if sc.turn_complete:
                             await self.audio_in_queue.put(
                                 (self._audio_generation, _PLAYBACK_TURN_END)
                             )
+
+                            if (
+                                input_transcription_seen
+                                and in_text.strip()
+                                and not input_transcription_accepted
+                                and not input_transcription_ignored
+                                and _is_english_transcription(in_text)
+                            ):
+                                input_transcription_accepted = True
+                                input_transcription_rejected = False
+                                self._accept_finalized_voice_command(
+                                    in_text,
+                                    input_language_code,
+                                )
+                                from actions.confirmation import note_user_turn, update_user_turn_text
+                                if not input_turn_noted:
+                                    note_user_turn(in_text)
+                                    input_turn_noted = True
+                                else:
+                                    update_user_turn_text(in_text)
+                            elif (
+                                input_transcription_seen
+                                and in_text.strip()
+                                and not input_transcription_accepted
+                                and not input_transcription_ignored
+                                and not input_transcription_rejected
+                            ):
+                                if not self._set_unreliable_audio_input(True):
+                                    input_transcription_ignored = True
+                                    in_text = ""
+                                    print(
+                                        "[JARVIS Audio] Ignored an unfinalized transcript "
+                                        "because a finalized command is still pending."
+                                    )
+                                else:
+                                    input_transcription_rejected = True
+                                    self._record_latest_user_request("")
+                                    print(
+                                        "[JARVIS Audio] Command rejected at turn completion: "
+                                        "the complete utterance was not English "
+                                        f"(latin_ratio={_latin_script_ratio(in_text):.2f})."
+                                    )
 
                             full_in = "" if input_transcription_rejected else in_text.strip()
                             if input_transcription_seen and full_in:
@@ -1237,7 +1495,7 @@ DRAWING POLICY:
                                 if not input_turn_noted:
                                     note_user_turn(full_in)
                                 update_user_turn_text(full_in)
-                            elif input_transcription_seen:
+                            elif input_transcription_seen and not input_transcription_ignored:
                                 from actions.confirmation import note_user_turn, update_user_turn_text
                                 if not input_turn_noted:
                                     note_user_turn("")
@@ -1268,17 +1526,19 @@ DRAWING POLICY:
                             input_transcription_seen = False
                             input_transcription_accepted = False
                             input_transcription_rejected = False
+                            input_transcription_ignored = False
                             output_transcription_rejected = False
 
                     if response.tool_call:
                         fn_responses = []
                         for fc in response.tool_call.function_calls:
-                            print(f"[JARVIS] 📞 {fc.name}")
+                            print(f"[JARVIS Audio] Tool call received: {fc.name}.")
                             fr = await self._execute_tool(fc)
                             fn_responses.append(fr)
                         await self.session.send_tool_response(
                             function_responses=fn_responses
                         )
+                        self._clear_pending_audio_command()
 
         except Exception as e:
             print(f"[JARVIS] ❌ Recv: {e}")

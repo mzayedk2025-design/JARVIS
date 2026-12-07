@@ -80,14 +80,18 @@ TOOL SELECTION:
   redirects to accounts.google.com, say sign-in is required rather than claiming the inbox loaded.
 - agent_task → ONLY for complex multi-step goals that require planning across multiple tools
   (e.g. "open Notepad and write a program", "research X and save to file"). Never use for Paint drawing.
-- For any natural-language request to draw an object or scene in Paint, use computer_control action
-  draw_object and pass the requested subject in description. Predictable shapes and scenes use the
+- Treat draw, sketch, illustrate, and generate/create/render/design requests for visual artwork as
+  drawing intents. Use computer_control action draw_object and pass the complete latest finalized
+  English request unchanged in description. A status follow-up such as "Tell me when it's done" is
+  not a new drawing request. Predictable shapes and scenes use the
   local structured drawing engine without Gemini/OpenRouter. Route diagrams (flowcharts, UML,
-  sequence, architecture, mind-map, or network diagrams) through Kroki. Use complex-image generation
-  only when a provider was explicitly configured; never imply an unconfigured provider is available.
-  Verify Paint focus and visible canvas changes before reporting success. Pass save_path only when
-  the user asks to save, and never claim saving without verification. Do not use prior requests,
-  conversation examples, or queued tasks as the subject. Report actual failures.
+  sequence, architecture, mind-map, or network diagrams) through Kroki. Complex artwork uses
+  Cloudflare Workers AI (FLUX) directly; do not call Gemini or OpenRouter for drawing plans. If
+  Cloudflare account credentials are missing, report that CLOUDFLARE_ACCOUNT_ID and
+  CLOUDFLARE_API_TOKEN must be configured; do not claim generation or fall back to a planner.
+  Verify Paint focus and visible canvas changes before reporting success. Generated art is saved as
+  PNG under generated_drawings unless save_path is specified. Never overwrite an existing file or
+  Paint canvas. Do not use prior requests or conversation examples as the subject.
 - When a Paint drawing is active, send follow-up additions, changes, undo, and clear requests to
   draw_object as edits to that session. Preserve the existing subject and canvas; plan and execute
   only the requested delta, not a full redraw.

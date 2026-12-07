@@ -3,7 +3,12 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from main import JarvisLive, _is_english_transcription, _merge_transcription
+from main import (
+    JarvisLive,
+    _is_drawing_request,
+    _is_english_transcription,
+    _merge_transcription,
+)
 
 
 class LiveLanguageTests(unittest.TestCase):
@@ -19,6 +24,8 @@ class LiveLanguageTests(unittest.TestCase):
         self.assertEqual(config.speech_config.language_code, "en-US")
         self.assertIn("English is JARVIS's default", config.system_instruction)
         self.assertIn("Never translate English speech", config.system_instruction)
+        self.assertIn("Treat requests to draw, sketch, illustrate", config.system_instruction)
+        self.assertIn("A status follow-up such as", config.system_instruction)
 
     def test_english_transcripts_are_accepted_but_hindi_is_rejected(self):
         for phrase in (
@@ -41,8 +48,104 @@ class LiveLanguageTests(unittest.TestCase):
         self.assertEqual(_merge_transcription(merged, "Paint."), merged)
         self.assertEqual(_merge_transcription(merged, "please"), "Open Paint. please")
 
+    def test_generate_visual_requests_are_drawing_intents_not_followups(self):
+        for request in (
+            "Generate a detailed futuristic armoured character and open it in Paint.",
+            "Generate a detailed futuristic city at night.",
+            "Create a flowchart.",
+        ):
+            with self.subTest(request=request):
+                self.assertTrue(_is_drawing_request(request))
+        self.assertFalse(_is_drawing_request("Tell me when it's done."))
+
 
 class LiveTranscriptionLogTests(unittest.IsolatedAsyncioTestCase):
+    async def test_typed_generate_request_is_finalized_and_handed_off_unchanged(self):
+        request = "Generate a detailed futuristic armoured character and open it in Paint."
+        ui = SimpleNamespace(
+            muted=False,
+            set_state=lambda state: None,
+            write_log=lambda text: None,
+        )
+        jarvis = JarvisLive(ui)
+        jarvis._loop = object()
+
+        async def send_client_content(**kwargs):
+            return None
+
+        jarvis.session = SimpleNamespace(send_client_content=send_client_content)
+        call = SimpleNamespace(
+            name="computer_control",
+            args={"action": "draw_object", "description": "an armoured character"},
+            id="typed-generate",
+        )
+
+        def consume_coroutine(coroutine, _loop):
+            coroutine.close()
+
+        with (
+            patch("asyncio.run_coroutine_threadsafe", side_effect=consume_coroutine),
+            patch("actions.confirmation.note_user_turn"),
+            patch("actions.confirmation.update_user_turn_text"),
+            patch(
+                "main.computer_control",
+                return_value="Generated and verified.",
+            ) as draw,
+        ):
+            jarvis._on_text_command(request)
+            result = await jarvis._execute_tool(call)
+
+        self.assertIn("Generated and verified", result.response["result"])
+        self.assertEqual(
+            draw.call_args.kwargs["parameters"]["description"],
+            request,
+        )
+
+    async def test_tool_description_is_used_if_user_text_state_is_missing(self):
+        ui = SimpleNamespace(
+            muted=False,
+            set_state=lambda state: None,
+            write_log=lambda text: None,
+        )
+        jarvis = JarvisLive(ui)
+        call = SimpleNamespace(
+            name="computer_control",
+            args={"action": "draw_object", "description": "a detailed futuristic robot"},
+            id="missing-request-state",
+        )
+
+        with patch(
+            "main.computer_control",
+            return_value="Generated and verified.",
+        ) as draw:
+            result = await jarvis._execute_tool(call)
+
+        self.assertIn("Generated and verified", result.response["result"])
+        self.assertEqual(
+            draw.call_args.kwargs["parameters"]["description"],
+            "a detailed futuristic robot",
+        )
+
+    async def test_followup_does_not_launch_a_stale_drawing_tool_call(self):
+        ui = SimpleNamespace(
+            muted=False,
+            set_state=lambda state: None,
+            write_log=lambda text: None,
+        )
+        jarvis = JarvisLive(ui)
+        jarvis._record_latest_user_request("Tell me when it's done.", source="typed")
+        call = SimpleNamespace(
+            name="computer_control",
+            args={"action": "draw_object", "description": "a futuristic city"},
+            id="followup-not-drawing",
+        )
+
+        with patch("main.computer_control") as draw:
+            result = await jarvis._execute_tool(call)
+
+        self.assertIn("no fresh finalized English drawing request", result.response["result"])
+        draw.assert_not_called()
+
     async def test_incremental_drawing_sequence_is_accepted_in_one_session(self):
         requests = (
             "Draw a car.",
@@ -143,7 +246,7 @@ class LiveTranscriptionLogTests(unittest.IsolatedAsyncioTestCase):
             server_content=SimpleNamespace(
                 output_transcription=None,
                 input_transcription=SimpleNamespace(
-                    text="Can you draw a car for me?",
+                    text="Draw a detailed futuristic robot.",
                     language_code="hi-IN",
                     finished=True,
                 ),
@@ -196,7 +299,7 @@ class LiveTranscriptionLogTests(unittest.IsolatedAsyncioTestCase):
             patch("main._update_memory_async"),
             patch(
                 "main.computer_control",
-                return_value="Drew and verified Can you draw a car for me? in Paint.",
+                return_value="Drew and verified a futuristic robot in Paint.",
             ) as draw,
         ):
             task = asyncio.create_task(jarvis._receive_audio())
@@ -208,8 +311,10 @@ class LiveTranscriptionLogTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(jarvis._unreliable_audio_input)
         draw.assert_called_once()
         parameters = draw.call_args.kwargs["parameters"]
-        self.assertEqual(parameters["description"], "Can you draw a car for me?")
-        self.assertTrue(any("You: Can you draw a car for me?" in line for line in logged))
+        self.assertEqual(parameters["description"], "Draw a detailed futuristic robot.")
+        self.assertTrue(
+            any("You: Draw a detailed futuristic robot." in line for line in logged)
+        )
         self.assertFalse(any("Command paused" in line for line in logged))
 
     async def test_stale_drawing_call_is_refused_when_latest_request_is_not_a_drawing(self):

@@ -934,25 +934,26 @@ class ComputerControlTests(unittest.TestCase):
 
         self.assertIn("canvas changed by only", result)
 
-    def test_drawing_plan_failure_is_logged_with_the_actual_reason(self):
+    def test_unmatched_artwork_requires_cloudflare_without_falling_back_to_planner(self):
         activity_log = []
         player = SimpleNamespace(write_log=activity_log.append)
         with (
-            patch.object(
-                computer_control,
-                "_generate_drawing_plan",
-                side_effect=RuntimeError("planner unavailable"),
-            ),
+            patch.object(computer_control, "_load_config", return_value={}),
+            patch.object(computer_control, "_generate_drawing_plan") as planner,
+            patch("actions.drawing_providers.requests.post") as post,
             patch.object(computer_control, "_fallback_drawing_plan", return_value=None),
-            patch.object(computer_control.traceback, "print_exc"),
         ):
-            result = computer_control._draw_paint_object("an unknown object", player=player)
+            result = computer_control._draw_paint_object(
+                "an original underwater fantasy creature",
+                player=player,
+            )
 
-        self.assertIn("planner unavailable", result)
-        self.assertTrue(any(
-            "AI planning request failed: RuntimeError: planner unavailable" in item
-            for item in activity_log
-        ))
+        self.assertIn("CLOUDFLARE_ACCOUNT_ID", result)
+        self.assertIn("CLOUDFLARE_API_TOKEN", result)
+        self.assertIn("No image request was sent", result)
+        planner.assert_not_called()
+        post.assert_not_called()
+        self.assertTrue(any("Image generation/import failed" in item for item in activity_log))
 
     def test_draw_object_action_is_registered(self):
         with patch.object(
@@ -991,6 +992,243 @@ class ComputerControlTests(unittest.TestCase):
 
 
 class DrawingProviderTests(unittest.TestCase):
+    def test_cloudflare_uses_configured_model_quality_and_base64_image(self):
+        import base64
+        from actions import drawing_providers
+
+        png = b"\x89PNG\r\n\x1a\nimage"
+        response = SimpleNamespace(
+            status_code=200,
+            ok=True,
+            headers={"Content-Type": "application/json"},
+            content=b"",
+            json=lambda: {"result": {"image": base64.b64encode(png).decode("ascii")}},
+        )
+        with (
+            patch.dict("os.environ", {}, clear=True),
+            patch.object(drawing_providers.requests, "post", return_value=response) as post,
+        ):
+            result, provider = drawing_providers.generate_cloudflare_image(
+                "A glass observatory beneath the sea.",
+                {
+                    "account_id": "test-account",
+                    "api_token": "test-secret",
+                    "model": "@cf/black-forest-labs/flux-1-schnell",
+                    "quality": "high",
+                    "width": 512,
+                    "height": 768,
+                },
+            )
+
+        self.assertEqual(result, png)
+        self.assertEqual(provider, "Cloudflare Workers AI")
+        post.assert_called_once()
+        self.assertEqual(
+            post.call_args.args[0],
+            "https://api.cloudflare.com/client/v4/accounts/test-account/"
+            "ai/run/@cf/black-forest-labs/flux-1-schnell",
+        )
+        self.assertEqual(
+            post.call_args.kwargs["json"],
+            {"prompt": "A glass observatory beneath the sea.", "steps": 8},
+        )
+        self.assertEqual(
+            post.call_args.kwargs["headers"]["Authorization"],
+            "Bearer test-secret",
+        )
+
+    def test_cloudflare_environment_configuration_overrides_file_values(self):
+        from actions import drawing_providers
+
+        png = b"\x89PNG\r\n\x1a\nimage"
+        response = SimpleNamespace(
+            status_code=200,
+            ok=True,
+            headers={"Content-Type": "image/png"},
+            content=png,
+        )
+        with (
+            patch.dict(
+                "os.environ",
+                {
+                    "CLOUDFLARE_ACCOUNT_ID": "environment-account",
+                    "CLOUDFLARE_API_TOKEN": "environment-secret",
+                    "CLOUDFLARE_IMAGE_MODEL": "@cf/example/flux-model",
+                },
+                clear=True,
+            ),
+            patch.object(drawing_providers.requests, "post", return_value=response) as post,
+        ):
+            image, _provider = drawing_providers.generate_cloudflare_image(
+                "An original landscape",
+                {
+                    "account_id": "file-account",
+                    "api_token": "file-secret",
+                    "model": "@cf/example/old-model",
+                },
+            )
+
+        self.assertEqual(image, png)
+        self.assertIn("environment-account", post.call_args.args[0])
+        self.assertIn("@cf/example/flux-model", post.call_args.args[0])
+        self.assertEqual(
+            post.call_args.kwargs["headers"]["Authorization"],
+            "Bearer environment-secret",
+        )
+
+    def test_cloudflare_auth_and_quota_errors_are_not_retried_or_exposed(self):
+        from actions import drawing_providers
+
+        settings = {"account_id": "test-account", "api_token": "test-secret"}
+        for status, expected in (
+            (401, "HTTP 401"),
+            (403, "HTTP 403"),
+            (429, "HTTP 429"),
+        ):
+            with self.subTest(status=status):
+                response = SimpleNamespace(
+                    status_code=status,
+                    ok=False,
+                    headers={},
+                )
+                with patch.object(
+                    drawing_providers.requests,
+                    "post",
+                    return_value=response,
+                ) as post:
+                    with self.assertRaises(drawing_providers.DrawingProviderError) as caught:
+                        drawing_providers.generate_cloudflare_image(
+                            "An original landscape", settings
+                        )
+
+                post.assert_called_once()
+                self.assertIn(expected, str(caught.exception))
+                self.assertNotIn("test-secret", str(caught.exception))
+
+    def test_cloudflare_retries_transient_server_error_once_only(self):
+        from actions import drawing_providers
+
+        response = SimpleNamespace(
+            status_code=500,
+            ok=False,
+            headers={},
+        )
+        with (
+            patch.object(
+                drawing_providers.requests,
+                "post",
+                side_effect=[response, response],
+            ) as post,
+            patch.object(drawing_providers.time, "sleep"),
+        ):
+            with self.assertRaises(drawing_providers.DrawingProviderError) as caught:
+                drawing_providers.generate_cloudflare_image(
+                    "An original landscape",
+                    {"account_id": "test-account", "api_token": "test-secret"},
+                )
+
+        self.assertEqual(post.call_count, 2)
+        self.assertIn("HTTP 500", str(caught.exception))
+        self.assertNotIn("test-secret", str(caught.exception))
+
+    def test_cloudflare_timeout_does_not_retry(self):
+        import requests
+        from actions import drawing_providers
+
+        with patch.object(
+            drawing_providers.requests,
+            "post",
+            side_effect=requests.Timeout("simulated timeout"),
+        ) as post:
+            with self.assertRaises(drawing_providers.DrawingProviderError) as caught:
+                drawing_providers.generate_cloudflare_image(
+                    "An original landscape",
+                    {"account_id": "test-account", "api_token": "test-secret"},
+                )
+
+        post.assert_called_once()
+        self.assertIn("timed out", str(caught.exception))
+        self.assertNotIn("test-secret", str(caught.exception))
+
+    def test_cloudflare_art_is_saved_in_project_output_at_configured_dimensions(self):
+        import io
+        from PIL import Image
+
+        image_buffer = io.BytesIO()
+        Image.new("RGB", (80, 60), (30, 80, 120)).save(image_buffer, format="PNG")
+        with tempfile.TemporaryDirectory() as directory:
+            with (
+                patch.object(computer_control, "_BASE", Path(directory)),
+                patch(
+                    "actions.drawing_providers.generate_image",
+                    return_value=(image_buffer.getvalue(), "Cloudflare Workers AI"),
+                ),
+                patch.object(
+                    computer_control,
+                    "_open_image_in_paint",
+                    return_value="Imported and verified in Paint.",
+                ) as open_paint,
+            ):
+                result = computer_control._generate_and_import_artwork(
+                    "An original landscape",
+                    {"provider": "cloudflare", "width": 512, "height": 768},
+                )
+
+            generated_files = list((Path(directory) / "generated_drawings").glob("*.png"))
+            self.assertEqual(len(generated_files), 1)
+            with Image.open(generated_files[0]) as generated:
+                self.assertEqual(generated.size, (512, 768))
+
+        self.assertIn("Imported and verified", result)
+        open_paint.assert_called_once()
+
+    def test_complex_art_routes_to_cloudflare_without_planner_fallback(self):
+        with (
+            patch.object(
+                computer_control,
+                "_load_config",
+                return_value={
+                    "image_generation": {
+                        "account_id": "test-account",
+                        "api_token": "test-secret",
+                    }
+                },
+            ),
+            patch.object(
+                computer_control,
+                "_generate_and_import_artwork",
+                return_value="Generated through Cloudflare.",
+            ) as generate,
+            patch.object(computer_control, "_generate_drawing_plan") as planner,
+        ):
+            result = computer_control._draw_paint_object(
+                "An elaborate underwater palace"
+            )
+
+        self.assertEqual(result, "Generated through Cloudflare.")
+        self.assertEqual(generate.call_args.args[1]["provider"], "cloudflare")
+        planner.assert_not_called()
+
+    def test_close_copyrighted_armor_prompt_is_not_sent_to_provider(self):
+        request = (
+            "Create a highly detailed, original futuristic red-and-gold armoured "
+            "superhero standing upright. Include a sophisticated helmet, glowing eyes, "
+            "intricate mechanical armour plating, a luminous circular chest reactor, "
+            "detailed shoulders and metallic textures. Full-body composition, "
+            "professional concept art."
+        )
+        with (
+            patch.object(computer_control, "_load_config") as load_config,
+            patch.object(computer_control, "_generate_and_import_artwork") as generate,
+            patch("actions.drawing_providers.requests.post") as post,
+        ):
+            result = computer_control._draw_paint_object(request)
+
+        self.assertIn("closely reproduces a recognizable copyrighted", result)
+        load_config.assert_not_called()
+        generate.assert_not_called()
+        post.assert_not_called()
+
     def test_kroki_posts_mermaid_and_validates_png(self):
         from actions import drawing_providers
 
