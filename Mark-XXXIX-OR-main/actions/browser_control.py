@@ -2477,7 +2477,7 @@ def find_and_click_page_element(
 
 # ── Public API ───────────────────────────────────────────────────────────────
 
-def browser_control(
+def _browser_control_dispatch(
     parameters:     dict,
     response=None,
     player=None,
@@ -2708,6 +2708,78 @@ def browser_control(
         result = f"Browser error during {action or 'request'}: {e}"
 
     return _finish_browser_action(result, player)
+
+
+def _capture_browser_target():
+    from actions.window_context import (
+        capture_foreground_window,
+        capture_window,
+    )
+
+    active = capture_foreground_window()
+    chrome_windows = _get_chrome_windows() if platform.system() == "Windows" else []
+    chrome_handles = {
+        int(getattr(window, "_hWnd", 0) or 0)
+        for window in chrome_windows
+    }
+    if active and active.hwnd in chrome_handles:
+        return active
+    if len(chrome_handles) == 1:
+        return capture_window(next(iter(chrome_handles)))
+    if active and (
+        "chrome" in active.class_name.casefold()
+        or "chrome" in active.title.casefold()
+    ):
+        return active
+    return None
+
+
+_BROWSER_CONTEXT_ACTIONS = {
+    "go_to",
+    "search",
+    "switch_tab",
+    "click",
+    "smart_click",
+    "click_new_tab",
+    "open_link",
+    "type",
+    "smart_type",
+    "scroll",
+    "fill_form",
+    "select",
+    "check",
+    "uncheck",
+    "download",
+    "back",
+    "forward",
+    "press",
+    "close",
+}
+
+
+def browser_control(
+    parameters: dict,
+    response=None,
+    player=None,
+    session_memory=None,
+) -> str:
+    parameters = parameters or {}
+    action = str(parameters.get("action", "")).lower().strip()
+    result = _browser_control_dispatch(
+        parameters,
+        response=response,
+        player=player,
+        session_memory=session_memory,
+    )
+    if action in _BROWSER_CONTEXT_ACTIONS:
+        from actions.window_context import record_action
+
+        record_action(
+            f"browser_control:{action}",
+            parameters,
+            _capture_browser_target(),
+        )
+    return result
 
 
 def _finish_browser_action(result: str, player=None) -> str:

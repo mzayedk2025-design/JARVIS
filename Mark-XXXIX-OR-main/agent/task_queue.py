@@ -181,21 +181,40 @@ class TaskQueue:
                 cancel_flag = task.cancel_flag,
             )
 
+            result_status = result.strip().casefold() if isinstance(result, str) else ""
+            cancelled_result = result_status.startswith("task cancelled")
+            failed_result = not isinstance(result, str) or result_status.startswith(
+                (
+                    "task failed",
+                    "task aborted",
+                    "task plan rejected",
+                    "revised task plan rejected",
+                    "i couldn't create a valid plan",
+                    "desktop task failed",
+                    "drawing failed",
+                )
+            )
             with self._lock:
-                if task.cancel_flag.is_set():
+                if task.cancel_flag.is_set() or cancelled_result:
                     task.status = TaskStatus.CANCELLED
+                elif failed_result:
+                    task.status = TaskStatus.FAILED
+                    task.error = result if isinstance(result, str) else "Executor returned no result."
                 else:
                     task.status = TaskStatus.COMPLETED
                     task.result = result
                 self._active_count -= 1
 
-            if task.on_complete and not task.cancel_flag.is_set():
+            if task.on_complete and task.status == TaskStatus.COMPLETED:
                 try:
                     task.on_complete(task.task_id, result)
                 except Exception as e:
                     print(f"[TaskQueue] ⚠️ on_complete callback error: {e}")
 
-            print(f"[TaskQueue] ✅ Completed: [{task.task_id}]")
+            if task.status == TaskStatus.COMPLETED:
+                print(f"[TaskQueue] ✅ Completed: [{task.task_id}]")
+            elif task.status == TaskStatus.FAILED:
+                print(f"[TaskQueue] ❌ Failed: [{task.task_id}] {task.error}")
 
         except Exception as e:
             with self._lock:

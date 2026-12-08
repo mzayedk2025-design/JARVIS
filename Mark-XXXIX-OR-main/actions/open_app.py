@@ -345,7 +345,7 @@ _OS_LAUNCHERS = {
 }
 
 
-def open_app(
+def _open_app_dispatch(
     parameters=None,
     response=None,
     player=None,
@@ -408,3 +408,25 @@ def open_app(
     except Exception as e:
         print(f"[open_app] ❌ {e}")
         return f"Failed to open {app_name}, sir: {e}"
+
+
+def open_app(
+    parameters=None,
+    response=None,
+    player=None,
+    session_memory=None,
+) -> str:
+    result = _open_app_dispatch(
+        parameters=parameters,
+        response=response,
+        player=player,
+        session_memory=session_memory,
+    )
+    if isinstance(result, str) and result.casefold().startswith("opened "):
+        from actions.window_context import capture_foreground_window, record_action
+        record_action(
+            "open_app",
+            {"app_name": (parameters or {}).get("app_name", "")},
+            capture_foreground_window(),
+        )
+    return result

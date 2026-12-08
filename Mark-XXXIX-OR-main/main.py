@@ -35,6 +35,7 @@ from actions.web_search        import web_search as web_search_action
 from actions.computer_control  import (
     computer_control,
     has_active_drawing_session,
+    is_clear_canvas_request,
     is_drawing_modification,
 )
 from actions.game_updater      import game_updater
@@ -193,7 +194,9 @@ TOOL_DECLARATIONS = [
             "Opens an installed Windows application through direct launch or Windows Start-app search, "
             "then verifies that its window exists. "
             "Use this whenever the user asks to open, launch, or start any app, "
-            "website, or program. Always call this tool — never just say you opened it."
+            "website, or program. For compound requests to open an app and write/type text, use "
+            "agent_task with the entire goal so JARVIS can open, wait, focus, type, and verify in order. "
+            "Always call this tool — never just say you opened it."
         ),
         "parameters": {
             "type": "OBJECT",
@@ -211,7 +214,8 @@ TOOL_DECLARATIONS = [
         "description": (
             "Fetches actual internet search results and source URLs from the configured "
             "DuckDuckGo search provider. Does not use an AI provider to perform the search; "
-            "JARVIS should summarize the returned results separately."
+            "JARVIS should summarize the returned results separately. Use only for information "
+            "retrieval; never use for application launching, typing, or any desktop command."
         ),
         "parameters": {
             "type": "OBJECT",
@@ -327,7 +331,9 @@ TOOL_DECLARATIONS = [
                         "'set brightness to 50%' -> brightness_set, value 50; "
                         "'set volume to 30%' -> volume_set, value 30; "
                         "'mute microphone' -> microphone_mute. Other supported computer "
-                        "actions include window, keyboard, scrolling, Wi-Fi and power controls."
+                        "actions include window, keyboard, scrolling, Wi-Fi and power controls. "
+                        "For undo, use the recorded desktop target; never send Ctrl+Z to the "
+                        "current foreground window."
                     ),
                 },
                 "description": {"type": "STRING", "description": "Natural language description of what to do"},
@@ -408,7 +414,11 @@ TOOL_DECLARATIONS = [
     },
     {
         "name": "desktop_control",
-        "description": "Controls wallpaper and desktop organization. For application interaction, use computer_control.",
+        "description": (
+            "Controls wallpaper and desktop organization. For application interaction, use "
+            "computer_control. Natural-language desktop tasks are converted to validated "
+            "structured operations; generated Python is never executed."
+        ),
         "parameters": {
             "type": "OBJECT",
             "properties": {
@@ -417,6 +427,10 @@ TOOL_DECLARATIONS = [
                 "url":    {"type": "STRING", "description": "Image URL for wallpaper_url"},
                 "mode":   {"type": "STRING", "description": "by_type or by_date for organize"},
                 "task":   {"type": "STRING", "description": "Natural language desktop task"},
+                "confirmed": {
+                    "type": "BOOLEAN",
+                    "description": "True only after explicit confirmation in a separate user turn",
+                },
             },
             "required": ["action"]
         }
@@ -458,6 +472,8 @@ TOOL_DECLARATIONS = [
         "description": (
             "Executes complex multi-step tasks requiring multiple tools or sequential UI interaction. "
             "Examples: 'research X and save to file' or 'find and organize files'. "
+            "Use this for requests to undo, revert, repeat, or continue a previous desktop action "
+            "when the original target window must be restored. "
             "For new Paint drawings and edits to the current Paint drawing, use computer_control "
             "action draw_object directly; do not queue them as agent_task. "
             "DO NOT use for single commands. NEVER use for Steam/Epic — use game_updater."
@@ -476,32 +492,48 @@ TOOL_DECLARATIONS = [
         "description": (
             "Controls the active Windows desktop: type Unicode/multiline text, use keyboard shortcuts, "
             "click/double/right-click, move/drag/draw, scroll, inspect windows, capture/observe screenshots, "
-            "and locate UI elements. For draw, sketch, illustrate, or generate/create/render/design "
+            "and interact with visible UI elements in any application. Use screen_click for a visible "
+            "button, hyperlink, tab, icon, or explicitly described screen coordinate; it uses UI "
+            "Automation first, screenshot identification as fallback, rejects ambiguous targets, and "
+            "verifies visible change. Use navigate for accessible page/tab navigation. Use bounded "
+            "scroll_to_edge for bounded scrolling to a content boundary, and scroll_continuously "
+            "for continuous scrolling; voice or typed stop/halt interrupts it. "
+            "Typing or keypresses in shell windows and reading the clipboard "
+            "require separate-turn confirmation. For draw, sketch, illustrate, or generate/create/render/design "
             "requests for visual artwork, use draw_object and pass the complete finalized user request "
             "unchanged; predictable objects use local structured geometry without AI, diagrams "
             "use Kroki, and complex artwork uses Cloudflare Workers AI directly without Gemini/OpenRouter "
             "drawing plans. It verifies "
             "Paint foreground focus and visible canvas changes before reporting success, and accepts an "
             "optional save_path for a PNG. It also applies incremental edits without redrawing unchanged "
-            "parts. Never claim an image was imported or saved without verification."
+            "parts. Use clear_canvas to clear any identified Paint canvas, including manually opened "
+            "or imported images; it does not require a JARVIS drawing session and verifies the result. "
+            "It records action targets by window handle and process identity. Undo, repeat, "
+            "and continue restore the exact recorded window and verify foreground focus before acting; "
+            "never send Ctrl+Z to whichever window is currently active. Never claim an image was "
+            "imported or saved without verification."
         ),
         "parameters": {
             "type": "OBJECT",
             "properties": {
-                "action":      {"type": "STRING", "description": "type | smart_type | click | double_click | right_click | hotkey | press | scroll | move | drag | draw_path | draw_object | copy | paste | screenshot | observe | active_window | maximize_window | wait | clear_field | focus_window | screen_find | screen_click | random_data | user_data"},
+                "action":      {"type": "STRING", "description": "type | smart_type | click | double_click | right_click | hotkey | press | scroll | scroll_continuously | scroll_to_edge | stop_scroll | navigate | move | drag | draw_path | draw_object | clear_canvas | copy | paste | screenshot | observe | active_window | maximize_window | wait | clear_field | focus_window | screen_find | screen_click | verify_text | undo | revert | repeat | continue | random_data | user_data"},
                 "text":        {"type": "STRING", "description": "Text to type or paste"},
                 "x":           {"type": "INTEGER", "description": "X coordinate"},
                 "y":           {"type": "INTEGER", "description": "Y coordinate"},
                 "keys":        {"type": "STRING", "description": "Key combination e.g. 'ctrl+c'"},
                 "key":         {"type": "STRING", "description": "Single key e.g. 'enter'"},
-                "direction":   {"type": "STRING", "description": "up | down | left | right"},
+                "direction":   {"type": "STRING", "description": "Scroll: up | down | left | right; navigate: back | forward | next_page | previous_page | next_tab | previous_tab | next"},
                 "amount":      {"type": "INTEGER", "description": "Scroll amount (default: 3)"},
+                "button":      {"type": "STRING", "description": "Mouse button for screen_click: left or right"},
+                "clicks":      {"type": "INTEGER", "description": "screen_click count: 1 or 2"},
+                "max_seconds": {"type": "NUMBER", "description": "Hard-bounded duration for scroll_continuously (maximum 30 seconds)"},
                 "seconds":     {"type": "NUMBER",  "description": "Seconds to wait"},
-                "title":       {"type": "STRING",  "description": "Window title for focus_window"},
-                "description": {"type": "STRING", "description": "Complete finalized user request for draw_object; UI element description for screen_find/screen_click"},
+                "title":       {"type": "STRING",  "description": "Explicit target window title for focus_window, clear_canvas, screen interaction, or undo/repeat/continue"},
+                "description": {"type": "STRING", "description": "Complete finalized user request for draw_object; visible target description for screen_find/screen_click"},
                 "type":        {"type": "STRING",  "description": "Data type for random_data"},
                 "field":       {"type": "STRING",  "description": "Field for user_data: name|email|city"},
                 "clear_first": {"type": "BOOLEAN", "description": "Clear field before typing (default: true)"},
+                "confirmed":   {"type": "BOOLEAN", "description": "True only after explicit confirmation in a separate user turn"},
                 "path":        {"type": "STRING",  "description": "Save path for screenshot"},
                 "save_path":  {"type": "STRING",  "description": "Optional PNG destination for a verified Paint drawing"},
                 "points":      {"type": "ARRAY", "items": {"type": "OBJECT", "properties": {
@@ -697,6 +729,9 @@ class JarvisLive:
 
     def _record_latest_user_request(self, text: str, source: str = "input") -> None:
         request = text.strip() if isinstance(text, str) else ""
+        if request:
+            from actions.computer_control import request_scroll_stop_from_user_text
+            request_scroll_stop_from_user_text(request)
         with self._user_request_lock:
             self._user_request_sequence += 1
             self._latest_user_request = request or None
@@ -888,6 +923,25 @@ witty when appropriate, and exceptionally articulate.
 
 Address the user as Sir when appropriate.
 """)
+        parts.append("""
+UNIVERSAL SCREEN INTERACTION:
+- For visible controls in any Windows application, use computer_control screen_click rather
+  than web_search or browser-only DOM actions. It checks UI Automation first and uses a
+  screenshot only when accessibility information cannot identify the target.
+- Identify a unique visible target. If multiple controls match, ask which one; do not guess.
+  Use x and y only when the user explicitly described a screen location or coordinates.
+- Use screen_click button=right or clicks=2 only when requested. An explicitly named title
+  may be focused after its HWND/PID is uniquely identified; never switch windows otherwise.
+- Use computer_control scroll for a bounded amount, scroll_to_edge for "to the top/bottom",
+  and scroll_continuously for "keep scrolling".
+  Continuous scrolling has a 30-second hard limit and stops if the target window changes,
+  movement cannot be verified, or the user says stop/halt. Do not run a scrolling loop yourself.
+- For page and tab navigation, use computer_control navigate so the visible application's
+  accessible controls determine the action; do not assume a universal keyboard shortcut.
+- Report a click or scroll as successful only when the tool confirms a visible change.
+- A click on a send/submit, purchase/payment, delete/remove/clear, overwrite/replace, or
+  publish/share control requires a separate-turn confirmation. Never set confirmed yourself.
+""")
         parts.append(sys_prompt)
         parts.append("""
 ENGLISH LANGUAGE POLICY:
@@ -901,6 +955,14 @@ ENGLISH LANGUAGE POLICY:
 - Use the transcription text itself to determine whether it is English; language-code metadata is
   advisory and must not override clearly Latin-script English text.
 - Keep activity-log speech transcriptions and assistant response transcriptions in English.
+""")
+        parts.append("""
+DESKTOP WINDOW CONTEXT:
+- For undo, revert, repeat, or continue requests referring to a previous desktop action, use the
+  recorded action context. Restore its exact original window and verify foreground focus first.
+- Never send Ctrl+Z directly to the currently active window. Use computer_control action undo.
+- If the recorded window identity is unavailable or the requested window matches multiple recorded
+  windows, ask the user which window they mean; do not guess from the active window or title alone.
 """)
         parts.append("""
 DRAWING POLICY:
@@ -972,9 +1034,80 @@ DRAWING POLICY:
                 },
             )
 
+        latest_user_request = self._peek_latest_user_request()
+        screen_plan_parameters = None
+        if name in {
+            "agent_task", "browser_control", "computer_settings",
+            "desktop_control", "web_search",
+        }:
+            screen_goal = (
+                latest_user_request
+                or args.get("goal")
+                or args.get("description", "")
+            )
+            if screen_goal:
+                from agent.planner import build_desktop_command_plan
+                candidate_plan = build_desktop_command_plan(str(screen_goal))
+                candidate_steps = (
+                    candidate_plan.get("steps", []) if candidate_plan else []
+                )
+                screen_actions = {
+                    "screen_click", "scroll", "scroll_continuously",
+                    "scroll_to_edge", "stop_scroll", "navigate",
+                }
+                if (
+                    len(candidate_steps) == 1
+                    and candidate_steps[0].get("tool") == "computer_control"
+                    and candidate_steps[0].get("parameters", {}).get("action")
+                    in screen_actions
+                ):
+                    screen_plan_parameters = candidate_steps[0]["parameters"]
+        if name == "computer_control":
+            action = str(args.get("action", "")).casefold().strip()
+            request_text = latest_user_request or ""
+            from agent.planner import extract_explicit_screen_coordinates
+            explicit_coordinates = extract_explicit_screen_coordinates(request_text)
+            if action in {
+                "click", "left_click", "double_click", "right_click", "screen_click",
+            }:
+                if explicit_coordinates:
+                    args["x"], args["y"] = explicit_coordinates
+                else:
+                    args.pop("x", None)
+                    args.pop("y", None)
+                    args["action"] = "screen_click"
+                    if not args.get("description"):
+                        args["description"] = request_text
+                    if action == "right_click":
+                        args["button"] = "right"
+                    elif action == "double_click":
+                        args["clicks"] = 2
+        clear_request_text = (
+            latest_user_request
+            if latest_user_request is not None
+            else args.get("goal") or args.get("description", "")
+        )
+        is_clear_canvas_call = (
+            name == "computer_control"
+            and (
+                str(args.get("action", "")).casefold() == "clear_canvas"
+                or (
+                    str(args.get("action", "")).casefold() == "draw_object"
+                    and is_clear_canvas_request(clear_request_text)
+                )
+            )
+        ) or (
+            name == "agent_task"
+            and is_clear_canvas_request(clear_request_text)
+        )
+        if is_clear_canvas_call and name == "computer_control":
+            args["action"] = "clear_canvas"
+            args.pop("description", None)
+
         drawing_request = None
         is_agent_drawing = (
-            name == "agent_task"
+            not is_clear_canvas_call
+            and name == "agent_task"
             and (
                 _is_drawing_request(str(args.get("goal", "")))
                 or (
@@ -987,7 +1120,8 @@ DRAWING POLICY:
             )
         )
         is_direct_drawing = (
-            name == "computer_control"
+            not is_clear_canvas_call
+            and name == "computer_control"
             and str(args.get("action", "")).casefold() == "draw_object"
         )
         if is_agent_drawing or is_direct_drawing:
@@ -1055,7 +1189,17 @@ DRAWING POLICY:
                 result = r or "Weather delivered."
 
             elif name == "browser_control":
-                r = await loop.run_in_executor(None, lambda: browser_control(parameters=args, player=self.ui))
+                if screen_plan_parameters:
+                    r = await loop.run_in_executor(
+                        None,
+                        lambda: computer_control(
+                            parameters=screen_plan_parameters,
+                            player=self.ui,
+                            completion_callback=self.speak,
+                        ),
+                    )
+                else:
+                    r = await loop.run_in_executor(None, lambda: browser_control(parameters=args, player=self.ui))
                 result = r or "Done."
 
             elif name == "file_controller":
@@ -1093,11 +1237,31 @@ DRAWING POLICY:
                 result = "Vision module activated. Stay completely silent — vision module will speak directly."
 
             elif name == "computer_settings":
-                r = await loop.run_in_executor(None, lambda: computer_settings(parameters=args, response=None, player=self.ui))
+                if screen_plan_parameters:
+                    r = await loop.run_in_executor(
+                        None,
+                        lambda: computer_control(
+                            parameters=screen_plan_parameters,
+                            player=self.ui,
+                            completion_callback=self.speak,
+                        ),
+                    )
+                else:
+                    r = await loop.run_in_executor(None, lambda: computer_settings(parameters=args, response=None, player=self.ui))
                 result = r or "Done."
 
             elif name == "desktop_control":
-                r = await loop.run_in_executor(None, lambda: desktop_control(parameters=args, player=self.ui))
+                if screen_plan_parameters:
+                    r = await loop.run_in_executor(
+                        None,
+                        lambda: computer_control(
+                            parameters=screen_plan_parameters,
+                            player=self.ui,
+                            completion_callback=self.speak,
+                        ),
+                    )
+                else:
+                    r = await loop.run_in_executor(None, lambda: desktop_control(parameters=args, player=self.ui))
                 result = r or "Done."
 
             elif name == "code_helper":
@@ -1109,7 +1273,15 @@ DRAWING POLICY:
                 result = r or "Done."
 
             elif name == "agent_task":
-                if drawing_request:
+                if is_clear_canvas_call:
+                    result = await loop.run_in_executor(
+                        None,
+                        lambda: computer_control(
+                            {"action": "clear_canvas"},
+                            player=self.ui,
+                        ),
+                    )
+                elif drawing_request:
                     result = await loop.run_in_executor(
                         None,
                         lambda: computer_control(
@@ -1120,6 +1292,15 @@ DRAWING POLICY:
                             player=self.ui,
                         ),
                     )
+                elif screen_plan_parameters:
+                    result = await loop.run_in_executor(
+                        None,
+                        lambda: computer_control(
+                            parameters=screen_plan_parameters,
+                            player=self.ui,
+                            completion_callback=self.speak,
+                        ),
+                    )
                 else:
                     from agent.task_queue import get_queue, TaskPriority
                     priority_map = {"low": TaskPriority.LOW, "normal": TaskPriority.NORMAL, "high": TaskPriority.HIGH}
@@ -1128,11 +1309,54 @@ DRAWING POLICY:
                     result   = f"Task started (ID: {task_id})."
 
             elif name == "web_search":
-                r = await loop.run_in_executor(None, lambda: web_search_action(parameters=args, player=self.ui))
-                result = r or "Done."
+                latest_request = self._peek_latest_user_request()
+                from agent.planner import build_desktop_command_plan
+                desktop_plan = (
+                    build_desktop_command_plan(latest_request)
+                    if latest_request
+                    else None
+                )
+                if desktop_plan:
+                    steps = desktop_plan.get("steps", [])
+                    screen_actions = {
+                        "screen_click", "scroll", "scroll_continuously",
+                        "scroll_to_edge", "stop_scroll", "navigate",
+                    }
+                    if (
+                        len(steps) == 1
+                        and steps[0].get("tool") == "computer_control"
+                        and steps[0].get("parameters", {}).get("action") in screen_actions
+                    ):
+                        result = await loop.run_in_executor(
+                            None,
+                            lambda: computer_control(
+                                parameters=steps[0]["parameters"],
+                                player=self.ui,
+                                completion_callback=self.speak,
+                            ),
+                        )
+                    else:
+                        from agent.executor import AgentExecutor
+                        result = await loop.run_in_executor(
+                            None,
+                            lambda: AgentExecutor().execute(
+                                goal=latest_request,
+                                speak=self.speak,
+                            ),
+                        )
+                else:
+                    r = await loop.run_in_executor(None, lambda: web_search_action(parameters=args, player=self.ui))
+                    result = r or "Done."
 
             elif name == "computer_control":
-                r = await loop.run_in_executor(None, lambda: computer_control(parameters=args, player=self.ui))
+                r = await loop.run_in_executor(
+                    None,
+                    lambda: computer_control(
+                        parameters=args,
+                        player=self.ui,
+                        completion_callback=self.speak,
+                    ),
+                )
                 result = r or "Done."
 
             elif name == "game_updater":

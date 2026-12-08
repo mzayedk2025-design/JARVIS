@@ -38,6 +38,9 @@ def _base_dir() -> Path:
 _BASE         = _base_dir()
 _CONFIG_PATH  = _BASE / "config" / "api_keys.json"
 _MEMORY_PATH  = _BASE / "memory" / "long_term.json"
+_SCROLL_STOP_EVENT = threading.Event()
+_SCROLL_STATE_LOCK = threading.Lock()
+_SCROLL_ACTIVE = False
 
 def _load_config() -> dict:
     try:
@@ -287,6 +290,10 @@ def _clear_field() -> str:
     pyautogui.press("delete")
     return "Field cleared"
 
+def _escape_applescript_string(value: str) -> str:
+    return value.replace("\\", "\\\\").replace('"', '\\"')
+
+
 def _focus_window(title: str) -> str:
     os_name = _get_os()
 
@@ -312,9 +319,10 @@ def _focus_window(title: str) -> str:
             return f"focus_window (Windows) failed: {e}"
 
     if os_name == "mac":
+        escaped_title = _escape_applescript_string(title)
         script = (
             f'tell application "System Events" to '
-            f'set frontmost of (first process whose name contains "{title}") to true'
+            f'set frontmost of (first process whose name contains "{escaped_title}") to true'
         )
         try:
             subprocess.run(
@@ -428,6 +436,25 @@ def _observe_screen(question: str = "Describe the current desktop and active app
     return f"Active window: {_active_window_title()}\n{description}"
 
 
+def _verify_visible_text(text: str, title: str = "") -> str:
+    expected = re.sub(r"\s+", " ", text.strip()).casefold()
+    if not expected:
+        return "Text verification failed: no expected text was provided."
+
+    active_title = _active_window_title()
+    if title and title.casefold() not in active_title.casefold():
+        return f"Text verification failed: active window is not {title!r}."
+
+    observation = _observe_screen(
+        f"Read the visible text in the active application. Confirm whether the exact text "
+        f"{text!r} is visible. If it is visible, include it exactly in your answer."
+    )
+    visible = re.sub(r"\s+", " ", observation).casefold()
+    if expected not in visible:
+        return f"Text verification failed: expected text is not visibly confirmed: {text[:80]}"
+    return f"Verified text visible: {text}"
+
+
 def _paint_windows():
     try:
         import pygetwindow
@@ -450,6 +477,68 @@ def _paint_window(title_hint: str | None = None):
         matching = [window for window in windows if hint in window.title.casefold()]
         return matching[0] if matching else None
     return windows[0] if windows else None
+
+
+def _paint_window_is_foreground(window) -> bool:
+    hwnd = int(getattr(window, "_hWnd", 0) or 0)
+    if not hwnd:
+        return False
+    try:
+        import win32con
+        import win32gui
+
+        foreground = int(win32gui.GetForegroundWindow() or 0)
+        if foreground == hwnd:
+            return True
+        return bool(
+            foreground
+            and win32gui.IsWindow(foreground)
+            and win32gui.GetAncestor(foreground, win32con.GA_ROOT) == hwnd
+        )
+    except Exception as exc:
+        print(f"[PaintDrawing] Could not verify foreground Paint window: {exc}")
+        return False
+
+
+def _select_paint_window_for_clear(title_hint: str = ""):
+    windows = _paint_windows()
+    if not windows:
+        return None, "Paint is not open or no Paint window could be identified."
+
+    if title_hint.strip():
+        hint = Path(title_hint).stem.casefold()
+        matches = [window for window in windows if hint in window.title.casefold()]
+        if len(matches) == 1:
+            return matches[0], None
+        if len(matches) > 1:
+            titles = ", ".join(window.title for window in matches)
+            return None, f"Several Paint windows match {title_hint!r}: {titles}."
+        return None, f"No Paint window matches {title_hint!r}."
+
+    try:
+        import win32con
+        import win32gui
+
+        foreground = int(win32gui.GetForegroundWindow() or 0)
+        for window in windows:
+            hwnd = int(getattr(window, "_hWnd", 0) or 0)
+            if foreground == hwnd or (
+                foreground
+                and win32gui.IsWindow(foreground)
+                and win32gui.GetAncestor(foreground, win32con.GA_ROOT) == hwnd
+            ):
+                return window, None
+    except Exception as exc:
+        print(f"[PaintDrawing] Could not inspect foreground Paint window: {exc}")
+
+    if len(windows) == 1:
+        return windows[0], None
+    titles = ", ".join(window.title for window in windows)
+    return (
+        None,
+        "Several Paint windows are open and none is foreground. Activate the intended "
+        f"canvas or specify its title: {titles}.",
+    )
 
 
 def _activate_paint_window(window) -> str | None:
@@ -579,13 +668,53 @@ def _activate_paint_window(window) -> str | None:
         )
 
 
-def _find_paint_canvas() -> tuple[int, int, int, int] | None:
+def _find_paint_canvas_uia(window) -> tuple[int, int, int, int] | None:
+    hwnd = int(getattr(window, "_hWnd", 0) or 0)
+    if not hwnd:
+        return None
+    try:
+        from pywinauto import Desktop
+
+        root = Desktop(backend="uia").window(handle=hwnd)
+        candidates = []
+        for control in root.descendants():
+            name = (
+                control.window_text()
+                or getattr(control.element_info, "name", "")
+                or ""
+            ).strip()
+            if "canvas" not in name.casefold():
+                continue
+            rect = control.rectangle()
+            left, top = int(rect.left), int(rect.top)
+            width, height = int(rect.width()), int(rect.height())
+            if (
+                width >= 100
+                and height >= 100
+                and left >= int(window.left)
+                and top >= int(window.top)
+                and left + width <= int(window.left + window.width)
+                and top + height <= int(window.top + window.height)
+            ):
+                candidates.append((left, top, width, height))
+        if candidates:
+            return max(candidates, key=lambda bounds: bounds[2] * bounds[3])
+    except Exception as exc:
+        print(f"[PaintDrawing] UI Automation could not locate Paint's canvas: {exc}")
+    return None
+
+
+def _find_paint_canvas(window=None) -> tuple[int, int, int, int] | None:
     import cv2
     import numpy as np
 
-    window = _paint_window()
+    window = window or _paint_window()
     if not window:
         return None
+
+    uia_canvas = _find_paint_canvas_uia(window)
+    if uia_canvas:
+        return uia_canvas
 
     screenshot = np.asarray(pyautogui.screenshot())
     left = max(0, int(window.left))
@@ -612,7 +741,7 @@ def _find_paint_canvas() -> tuple[int, int, int, int] | None:
         and stats[index, cv2.CC_STAT_HEIGHT] >= 100
     ]
     if not candidates:
-        return None
+        return _find_paint_canvas_uia(window)
     x, y, width, height, _ = max(
         candidates, key=lambda stat: stat[cv2.CC_STAT_AREA]
     )
@@ -656,6 +785,20 @@ OPENROUTER_DRAWING_MAX_ATTEMPTS = 2
 _PAINT_DRAWING_LOCK = threading.Lock()
 _DRAWING_SESSION_LOCK = threading.Lock()
 _DRAWING_SESSION = None
+
+
+def is_clear_canvas_request(text: str) -> bool:
+    if not isinstance(text, str) or not text.strip():
+        return False
+    return bool(re.search(
+        r"\b(?:clear|wipe|erase)\s+"
+        r"(?:(?:the|all|entire|whole)\s+)?"
+        r"(?:paint\s+)?canvas\b|"
+        r"\b(?:clear|wipe|erase)\s+(?:the\s+)?"
+        r"(?:canvas|drawing|picture|everything)\b",
+        text,
+        re.IGNORECASE,
+    ))
 
 
 def is_drawing_modification(text: str, has_session: bool = False) -> bool:
@@ -830,13 +973,14 @@ _PAINT_COLOR_SWATCHES = {
 }
 
 
-def _prepare_paint_canvas() -> tuple[tuple[int, int, int, int] | None, str | None]:
+def _prepare_paint_canvas(window=None) -> tuple[tuple[int, int, int, int] | None, str | None]:
     if _get_os() != "windows":
         return None, "Paint drawing is supported on Windows only."
     _require_pyautogui()
 
-    window = _paint_window()
-    if not window:
+    if window is None:
+        window = _paint_window()
+    if window is None:
         from actions.open_app import open_app
 
         launch_result = open_app({"app_name": "Paint"})
@@ -857,7 +1001,7 @@ def _prepare_paint_canvas() -> tuple[tuple[int, int, int, int] | None, str | Non
 
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline:
-        canvas = _find_paint_canvas()
+        canvas = _find_paint_canvas(window)
         if canvas:
             return canvas, None
         time.sleep(0.35)
@@ -1853,9 +1997,115 @@ def _canvas_ink_pixel_count(image) -> int:
     return int(np.any(image < 245, axis=2).sum())
 
 
-def _canvas_changed_pixel_count(before, after) -> int:
+def _canvas_is_blank_after_clear(image) -> bool:
+    import numpy as np
+
+    if image is None or not getattr(image, "size", 0):
+        return False
+    height, width = image.shape[:2]
+    margin = min(3, max(0, (min(height, width) - 1) // 2))
+    region = image[margin:height - margin, margin:width - margin]
+    if region.size == 0:
+        return False
+    if _canvas_ink_pixel_count(region) < 10:
+        return True
+    pixels = region.reshape(-1, region.shape[-1]).astype("int16")
+    median = np.median(pixels, axis=0)
+    uniform = np.max(np.abs(pixels - median), axis=1) <= 3
+    return float(uniform.mean()) >= 0.995
+
+
+def _canvas_changed_pixel_count(before, after, threshold: int = 30) -> int:
     return int(
-        (abs(after.astype("int16") - before.astype("int16")).max(axis=2) > 30).sum()
+        (
+            abs(after.astype("int16") - before.astype("int16")).max(axis=2)
+            > threshold
+        ).sum()
+    )
+
+
+def _clear_paint_canvas(player=None, title_hint: str = "") -> str:
+    if _get_os() != "windows":
+        return "Failed to clear Paint canvas: this operation is supported on Windows only."
+    try:
+        _require_pyautogui()
+    except Exception as exc:
+        return (
+            "Failed to clear Paint canvas: desktop input is unavailable "
+            f"({type(exc).__name__}: {exc})."
+        )
+
+    window, selection_error = _select_paint_window_for_clear(title_hint)
+    if selection_error:
+        _drawing_status(player, f"Canvas clear could not start: {selection_error}")
+        return f"Failed to clear Paint canvas: {selection_error}"
+
+    focus_error = _activate_paint_window(window)
+    if focus_error or not _paint_window_is_foreground(window):
+        detail = focus_error or "Paint did not remain in the foreground."
+        _drawing_status(player, f"Canvas clear refused: {detail}")
+        return f"Failed to clear Paint canvas: {detail} No canvas input was sent."
+
+    canvas, error = _prepare_paint_canvas(window=window)
+    if error or not canvas:
+        detail = error or "Paint's canvas could not be identified."
+        _drawing_status(player, f"Canvas clear could not start: {detail}")
+        return f"Failed to clear Paint canvas: {detail}"
+
+    try:
+        before = _capture_paint_canvas(canvas)
+    except Exception as exc:
+        return (
+            "Failed to clear Paint canvas while observing it: "
+            f"{type(exc).__name__}: {exc}"
+        )
+    left, top, width, height = canvas
+    if not _paint_window_is_foreground(window):
+        return "Failed to clear Paint canvas: Paint lost foreground focus; no input was sent."
+    try:
+        pyautogui.click(left + width // 2, top + height // 2)
+        if not _paint_window_is_foreground(window):
+            return "Failed to clear Paint canvas: Paint lost foreground focus before clearing."
+        pyautogui.hotkey("ctrl", "a")
+        pyautogui.press("delete")
+        pyautogui.press("esc")
+        time.sleep(0.4)
+        if not _paint_window_is_foreground(window):
+            return (
+                "Failed to clear Paint canvas: Paint lost foreground focus during clearing; "
+                "verification was not possible."
+            )
+        after = _capture_paint_canvas(canvas)
+    except Exception as exc:
+        return f"Failed to clear Paint canvas: {type(exc).__name__}: {exc}"
+
+    if after.shape != before.shape:
+        return (
+            "Failed to clear Paint canvas: the visible canvas dimensions changed "
+            "during the operation."
+        )
+    changed_pixels = _canvas_changed_pixel_count(before, after, threshold=5)
+    if not _canvas_is_blank_after_clear(after):
+        _drawing_status(
+            player,
+            f"Canvas clear verification failed ({changed_pixels} changed pixels).",
+        )
+        return (
+            "Failed to clear Paint canvas: visible content remains or the clear "
+            f"could not be verified ({changed_pixels} changed pixels)."
+        )
+
+    _store_drawing_session(None)
+    if changed_pixels == 0:
+        return "No action needed: the Paint canvas is already clear."
+    _drawing_status(
+        player,
+        f"Canvas clear verified ({changed_pixels} changed pixels; "
+        f"{width}x{height} viewport preserved).",
+    )
+    return (
+        f"Cleared and verified the Paint canvas ({changed_pixels} changed pixels; "
+        f"{width}x{height} viewport preserved)."
     )
 
 
@@ -2591,6 +2841,8 @@ def _draw_paint_object(
         _drawing_status(player, error)
         return error
     description = description.strip()
+    if is_clear_canvas_request(description):
+        return _clear_paint_canvas(player=player)
     if _is_restricted_armored_character_request(description):
         return (
             "I can’t generate a design that closely reproduces a recognizable copyrighted "
@@ -2964,33 +3216,709 @@ def _draw_paint_spacecraft() -> str:
         return f"Paint spacecraft drawing failed: {e}"
 
 
-def _screen_find(description: str) -> tuple[int, int] | None:
+def _window_screen_bounds(identity) -> tuple[int, int, int, int] | None:
+    from actions import window_context
+
+    if not identity or not identity.is_stable or not window_context.foreground_matches(identity):
+        return None
+    try:
+        import win32gui
+
+        left, top, right, bottom = win32gui.GetWindowRect(identity.hwnd)
+        if right <= left or bottom <= top:
+            return None
+        return int(left), int(top), int(right), int(bottom)
+    except Exception as exc:
+        print(f"[ComputerControl] Could not read target window bounds: {exc}")
+        return None
+
+
+def _capture_target_window(identity):
+    bounds = _window_screen_bounds(identity)
+    if not bounds:
+        return None
+    left, top, right, bottom = bounds
+    try:
+        _require_pyautogui()
+        return pyautogui.screenshot(
+            region=(left, top, right - left, bottom - top)
+        ).convert("RGB")
+    except Exception as exc:
+        print(f"[ComputerControl] Could not capture target window: {exc}")
+        return None
+
+
+def _position_pointer_in_window(identity) -> bool:
+    bounds = _window_screen_bounds(identity)
+    if not bounds:
+        return False
+    try:
+        _require_pyautogui()
+        pyautogui.moveTo(
+            (bounds[0] + bounds[2]) // 2,
+            (bounds[1] + bounds[3]) // 2,
+            duration=0,
+        )
+        return True
+    except Exception as exc:
+        print(f"[ComputerControl] Could not position pointer in target window: {exc}")
+        return False
+
+
+def _screen_images_changed(before, after, threshold: int = 30) -> bool:
+    if before is None or after is None:
+        return False
+    import numpy as np
+
+    before_pixels = np.asarray(before.convert("RGB"), dtype=np.int16)
+    after_pixels = np.asarray(after.convert("RGB"), dtype=np.int16)
+    if before_pixels.shape != after_pixels.shape:
+        return True
+    differences = np.max(np.abs(after_pixels - before_pixels), axis=2)
+    return int(np.count_nonzero(differences > threshold)) >= 10
+
+
+def _resolve_screen_window(title_hint: str = ""):
+    from actions import window_context
+
+    if title_hint:
+        matches = window_context.find_matching_windows(title_hint)
+        if not matches:
+            return None, f"No visible window matches {title_hint!r}."
+        if len(matches) > 1:
+            return None, (
+                f"Several windows match {title_hint!r}. Please identify the exact window."
+            )
+        identity = matches[0]
+        if not window_context.foreground_matches(identity):
+            restored, message = window_context.restore_window(identity)
+            if not restored:
+                return None, f"Could not focus the requested window: {message}"
+    else:
+        identity = window_context.capture_foreground_window()
+
+    if not identity or not identity.is_stable:
+        return None, "The target window could not be uniquely identified."
+    if not window_context.foreground_matches(identity):
+        return None, "The target window is not verified in the foreground."
+    return identity, None
+
+
+_SCREEN_ROLE_TYPES = {
+    "button": {"Button"},
+    "link": {"Hyperlink", "Link"},
+    "hyperlink": {"Hyperlink", "Link"},
+    "tab": {"TabItem"},
+    "textbox": {"Edit"},
+    "searchbox": {"Edit", "ComboBox"},
+    "checkbox": {"CheckBox"},
+    "icon": {"Button", "Hyperlink", "Link", "MenuItem", "TabItem"},
+    "menu": {"MenuItem"},
+}
+_SCREEN_QUERY_STOPWORDS = {
+    "a", "an", "and", "at", "click", "double", "in", "on", "please",
+    "right", "left", "top", "bottom", "the", "to", "button", "link", "hyperlink",
+    "tab", "icon", "textbox", "searchbox", "checkbox", "menu",
+}
+_SCREEN_SENSITIVE_ACTION_PATTERN = re.compile(
+    r"\b(?:buy|purchase|checkout|place\s+order|pay|payment|transfer|send|submit|"
+    r"delete|remove|trash|erase|clear|overwrite|replace|publish|post|share)\b",
+    re.IGNORECASE,
+)
+
+
+def _screen_accessible_elements(identity) -> list[dict]:
+    try:
+        from pywinauto import Application
+
+        app = Application(backend="uia").connect(handle=identity.hwnd, timeout=2)
+        root = app.window(handle=identity.hwnd)
+        elements = []
+        wanted_types = {
+            "Button", "CheckBox", "ComboBox", "DataItem", "Edit", "Heading",
+            "Hyperlink", "Link", "ListItem", "MenuItem", "RadioButton",
+            "TabItem", "TableItem", "Text", "TreeItem",
+        }
+        for control in root.descendants():
+            try:
+                info = control.element_info
+                control_type = str(getattr(info, "control_type", "") or "")
+                if control_type not in wanted_types or not control.is_visible():
+                    continue
+                name = (
+                    getattr(info, "name", "")
+                    or control.window_text()
+                    or getattr(info, "automation_id", "")
+                    or ""
+                ).strip()
+                rect = control.rectangle()
+                bounds = (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
+                if not name or bounds[2] <= bounds[0] or bounds[3] <= bounds[1]:
+                    continue
+                if not control.is_enabled():
+                    continue
+                elements.append({
+                    "control": control,
+                    "type": control_type,
+                    "name": re.sub(r"\s+", " ", name),
+                    "bounds": bounds,
+                })
+                if len(elements) >= 500:
+                    break
+            except Exception as exc:
+                print(f"[ComputerControl] Skipping inaccessible UIA element: {exc}")
+        return elements
+    except Exception as exc:
+        print(f"[ComputerControl] UI Automation unavailable for target window: {exc}")
+        return []
+
+
+def _screen_query_parts(description: str):
+    normalized = re.sub(r"[^a-z0-9 ]+", " ", description.casefold())
+    normalized = re.sub(r"\s+", " ", normalized).strip()
+    role = next(
+        (word for word in normalized.split() if word in _SCREEN_ROLE_TYPES),
+        None,
+    )
+    location_match = re.search(
+        r"\b(top|bottom)\s+(left|right)\b|\b(top|bottom)\s+(?:left|right)\b",
+        normalized,
+    )
+    location = None
+    if location_match:
+        location = f"{location_match.group(1) or location_match.group(3)}_{location_match.group(2) or location_match.group(4)}"
+    tokens = [
+        token for token in normalized.split()
+        if token not in _SCREEN_QUERY_STOPWORDS and len(token) > 1
+    ]
+    return role, location, tokens
+
+
+def _element_in_location(element: dict, location: str, bounds) -> bool:
+    left, top, right, bottom = bounds
+    x1, y1, x2, y2 = element["bounds"]
+    center_x = (x1 + x2) / 2
+    center_y = (y1 + y2) / 2
+    horizontal_mid = (left + right) / 2
+    vertical_mid = (top + bottom) / 2
+    return (
+        (not location.endswith("left") or center_x < horizontal_mid)
+        and (not location.endswith("right") or center_x >= horizontal_mid)
+        and (not location.startswith("top") or center_y < vertical_mid)
+        and (not location.startswith("bottom") or center_y >= vertical_mid)
+    )
+
+
+def _match_screen_accessible_element(description: str, elements: list[dict], bounds):
+    role, location, tokens = _screen_query_parts(description)
+    allowed_types = _SCREEN_ROLE_TYPES.get(role) if role else {
+        "Button", "CheckBox", "DataItem", "Heading", "Hyperlink", "Link",
+        "ListItem", "MenuItem", "RadioButton", "TabItem", "TableItem", "Text",
+        "TreeItem",
+    }
+    matches = []
+    for element in elements:
+        if element["type"] not in allowed_types:
+            continue
+        if location and not _element_in_location(element, location, bounds):
+            continue
+        name = element["name"].casefold()
+        if tokens and not all(token in name for token in tokens):
+            continue
+        if not tokens and not location:
+            continue
+        matches.append(element)
+    if len(matches) > 1:
+        labels = ", ".join(repr(item["name"]) for item in matches[:4])
+        return None, f"Several visible controls match: {labels}."
+    return (matches[0] if matches else None), None
+
+
+def _screen_find_details(
+    description: str,
+    identity=None,
+    *,
+    require_label: bool = False,
+) -> tuple[int, int, str] | None:
     import base64
     from or_client import client
 
     _require_pyautogui()
-    w, h = pyautogui.size()
-    image = pyautogui.screenshot()
+    origin_x = origin_y = 0
+    if identity is not None:
+        bounds = _window_screen_bounds(identity)
+        if not bounds:
+            return None
+        origin_x, origin_y, right, bottom = bounds
+        image = pyautogui.screenshot(
+            region=(origin_x, origin_y, right - origin_x, bottom - origin_y)
+        )
+        w, h = image.size
+        scope = (
+            f"a screenshot cropped to the verified foreground window at "
+            f"screen offset ({origin_x},{origin_y})"
+        )
+    else:
+        w, h = pyautogui.size()
+        image = pyautogui.screenshot()
+        scope = f"a screenshot of the {w}x{h} pixel screen"
     buffer = io.BytesIO()
     image.save(buffer, format="PNG")
     image_b64 = base64.b64encode(buffer.getvalue()).decode("ascii")
-    text = client.vision(
-        f"This is a screenshot of a {w}x{h} pixel screen. "
-        f"Locate the UI element: '{description}'. "
-        "Reply ONLY with center coordinates as: x,y — or NOT_FOUND",
+    text = str(client.vision(
+        f"This is {scope} measuring {w}x{h} pixels. "
+        f"Locate the uniquely identifiable visible UI element: '{description}'. "
+        "If there is more than one plausible match, reply only AMBIGUOUS. "
+        "If no match is visible, reply only NOT_FOUND. Otherwise reply exactly "
+        "FOUND x,y | LABEL: concise visible name or role | CONFIDENCE: HIGH, "
+        "using original screen coordinates.",
         image_b64=image_b64,
         mime="image/png",
-    )
-    if "NOT_FOUND" in text.upper():
+    ))
+    if any(marker in text.upper() for marker in ("NOT_FOUND", "AMBIGUOUS")):
         return None
     match = re.search(r"(\d+)\s*,\s*(\d+)", text)
-    return (int(match.group(1)), int(match.group(2))) if match else None
+    if not match:
+        return None
+    label_match = re.search(r"\bLABEL\s*:\s*([^|\r\n]+)", text, re.IGNORECASE)
+    label = label_match.group(1).strip().strip("\"'") if label_match else ""
+    confidence_match = re.search(
+        r"\bCONFIDENCE\s*:\s*(HIGH|MEDIUM|LOW)\b", text, re.IGNORECASE
+    )
+    if require_label and (
+        not text.lstrip().upper().startswith("FOUND")
+        or not label
+        or not confidence_match
+        or confidence_match.group(1).casefold() != "high"
+    ):
+        return None
+    x, y = int(match.group(1)), int(match.group(2))
+    if identity is not None:
+        bounds = _window_screen_bounds(identity)
+        if not bounds or not (bounds[0] <= x < bounds[2] and bounds[1] <= y < bounds[3]):
+            return None
+    else:
+        screen_width, screen_height = pyautogui.size()
+        if not (0 <= x < screen_width and 0 <= y < screen_height):
+            return None
+    return x, y, label
 
-def computer_control(
+
+def _screen_find(description: str, identity=None) -> tuple[int, int] | None:
+    target = _screen_find_details(description, identity)
+    return (target[0], target[1]) if target else None
+
+
+def _screen_click(
+    description: str = "",
+    *,
+    x: int | None = None,
+    y: int | None = None,
+    title: str = "",
+    button: str = "left",
+    clicks: int = 1,
+    confirmed=False,
+) -> str:
+    from actions import window_context
+
+    if button not in {"left", "right"} or clicks not in {1, 2}:
+        return "Screen interaction failed: unsupported mouse button or click count."
+    if isinstance(clicks, bool):
+        return "Screen interaction failed: click count must be 1 or 2."
+    if (x is None) != (y is None):
+        return "Screen interaction failed: explicit coordinates require both x and y."
+    if x is not None and (
+        isinstance(x, bool) or isinstance(y, bool)
+        or not isinstance(x, int) or not isinstance(y, int)
+    ):
+        return "Screen interaction failed: coordinates must be integer screen positions."
+    if x is None and not description.strip():
+        return "Screen interaction failed: provide a visible target or explicit coordinates."
+    identity, error = _resolve_screen_window(title)
+    if error:
+        return f"Screen interaction failed: {error}"
+    bounds = _window_screen_bounds(identity)
+    before = _capture_target_window(identity)
+    if not bounds or before is None:
+        return "Screen interaction failed: target window focus or screenshot could not be verified."
+
+    coords = None
+    label = description.strip() or "the explicitly described screen location"
+    if x is not None:
+        if not (bounds[0] <= x < bounds[2] and bounds[1] <= y < bounds[3]):
+            return "Screen interaction failed: coordinates are outside the target window."
+        coords = (x, y)
+        point_targets = [
+            element["name"]
+            for element in _screen_accessible_elements(identity)
+            if (
+                element["bounds"][0] <= x < element["bounds"][2]
+                and element["bounds"][1] <= y < element["bounds"][3]
+            )
+        ]
+        sensitive_targets = [
+            name for name in point_targets
+            if _SCREEN_SENSITIVE_ACTION_PATTERN.search(name)
+        ]
+        if sensitive_targets:
+            label = ", ".join(sorted(set(sensitive_targets)))
+    else:
+        elements = _screen_accessible_elements(identity)
+        element, match_error = _match_screen_accessible_element(
+            description, elements, bounds
+        )
+        if match_error:
+            return f"Screen interaction ambiguous: {match_error} Please clarify the target."
+        if element:
+            left, top, right, bottom = element["bounds"]
+            coords = ((left + right) // 2, (top + bottom) // 2)
+            label = element["name"]
+        else:
+            visual_target = _screen_find_details(
+                description,
+                identity,
+                require_label=True,
+            )
+            if not visual_target:
+                return (
+                    f"Screen interaction failed: could not uniquely identify "
+                    f"{description!r} with a verified visible label in the target window."
+                )
+            coords = visual_target[:2]
+            label = visual_target[2]
+
+    if (
+        _SCREEN_SENSITIVE_ACTION_PATTERN.search(label)
+        or _SCREEN_SENSITIVE_ACTION_PATTERN.search(description)
+    ):
+        from actions.confirmation import require_confirmation
+
+        confirmation = require_confirmation(
+            "screen_interaction",
+            {
+                "window_hwnd": identity.hwnd,
+                "window_pid": identity.pid,
+                "target": label or description,
+                "button": button,
+                "clicks": clicks,
+            },
+            confirmed,
+        )
+        if confirmation:
+            return confirmation
+
+    if not window_context.foreground_matches(identity):
+        return "Screen interaction failed: the target window lost foreground focus; no click was sent."
+    _require_pyautogui()
+    pyautogui.click(coords[0], coords[1], button=button, clicks=clicks)
+    time.sleep(0.2)
+    if not window_context.foreground_matches(identity):
+        return (
+            "Screen interaction failed: the target window changed after the click; "
+            "the result could not be verified."
+        )
+    after = _capture_target_window(identity)
+    if not _screen_images_changed(before, after):
+        return (
+            f"Click verification failed: input was sent to {label!r}, but no visible "
+            "change could be verified."
+        )
+    action_name = "Double-clicked" if clicks == 2 else (
+        "Right-clicked" if button == "right" else "Clicked"
+    )
+    return f"{action_name} {label!r} in {_window_description(identity)} and verified a visible change."
+
+
+def _verified_scroll(direction: str, amount: int, title: str = "") -> str:
+    from actions import window_context
+
+    if direction not in {"up", "down", "left", "right"} or not 1 <= amount <= 100:
+        return "Screen interaction failed: invalid scroll direction or amount."
+    identity, error = _resolve_screen_window(title)
+    if error:
+        return f"Screen interaction failed: {error}"
+    if not _position_pointer_in_window(identity):
+        return "Scroll verification failed: target window could not be positioned."
+    before = _capture_target_window(identity)
+    if before is None:
+        return "Scroll verification failed: target window focus or screenshot could not be verified."
+    if not window_context.foreground_matches(identity):
+        return "Screen interaction failed: target window lost focus; no scroll was sent."
+    _scroll(direction=direction, amount=amount)
+    time.sleep(0.2)
+    if not window_context.foreground_matches(identity):
+        return "Scroll verification failed: the target window changed during scrolling."
+    after = _capture_target_window(identity)
+    if not _screen_images_changed(before, after):
+        return "Scroll verification failed: no visible movement was detected."
+    return f"Scrolled {direction} ×{amount} in {_window_description(identity)} and verified visible movement."
+
+
+def _navigate(direction: str, title: str = "") -> str:
+    identity, error = _resolve_screen_window(title)
+    if error:
+        return f"Screen interaction failed: {error}"
+    if direction in {"next_tab", "previous_tab"}:
+        elements = _screen_accessible_elements(identity)
+        tabs = [element for element in elements if element["type"] == "TabItem"]
+        if len(tabs) < 2:
+            return "Screen interaction failed: the target application exposes no adjacent accessible tabs."
+        selected = []
+        for index, element in enumerate(tabs):
+            try:
+                if element["control"].is_selected():
+                    selected.append(index)
+            except Exception as exc:
+                print(f"[ComputerControl] Could not inspect tab selection: {exc}")
+        if len(selected) != 1:
+            return "Screen interaction failed: the current tab could not be uniquely identified."
+        offset = 1 if direction == "next_tab" else -1
+        target_index = selected[0] + offset
+        if not 0 <= target_index < len(tabs):
+            return "Screen interaction failed: there is no adjacent tab in that direction."
+        target = tabs[target_index]
+        return _screen_click(
+            target["name"],
+            x=(target["bounds"][0] + target["bounds"][2]) // 2,
+            y=(target["bounds"][1] + target["bounds"][3]) // 2,
+            title=title,
+        )
+
+    labels = {
+        "back": "Back button",
+        "forward": "Forward button",
+        "next_page": "Next page button",
+        "previous_page": "Previous page button",
+        "next": "Next button",
+    }
+    label = labels.get(direction)
+    if not label:
+        return f"Screen interaction failed: unsupported navigation direction {direction!r}."
+    result = _screen_click(label, title=title)
+    if (
+        direction in {"next_page", "previous_page"}
+        and result.startswith("Screen interaction failed: could not uniquely identify")
+    ):
+        fallback = "Next button" if direction == "next_page" else "Previous button"
+        return _screen_click(fallback, title=title)
+    return result
+
+
+def _continuous_scroll(
+    direction: str,
+    amount: int = 1,
+    title: str = "",
+    max_seconds: float = 30.0,
+    until_edge: bool = False,
+    completion_callback=None,
+) -> str:
+    global _SCROLL_ACTIVE
+    identity, error = _resolve_screen_window(title)
+    if error:
+        return f"Screen interaction failed: {error}"
+    if direction not in {"up", "down"} or not 1 <= amount <= 5:
+        return "Screen interaction failed: invalid continuous scroll direction or amount."
+    if (
+        isinstance(max_seconds, bool)
+        or not isinstance(max_seconds, (int, float))
+        or not math.isfinite(max_seconds)
+        or not 0.1 <= max_seconds <= 30
+    ):
+        return "Screen interaction failed: continuous scroll duration must be from 0.1 to 30 seconds."
+    with _SCROLL_STATE_LOCK:
+        if _SCROLL_ACTIVE:
+            return "Continuous scroll failed: another continuous scroll is already running."
+        _SCROLL_ACTIVE = True
+        _SCROLL_STOP_EVENT.clear()
+
+    def run_scroll():
+        try:
+            result = _run_continuous_scroll(
+                identity,
+                direction,
+                amount,
+                max_seconds,
+                until_edge,
+            )
+        except Exception as exc:
+            with _SCROLL_STATE_LOCK:
+                _SCROLL_ACTIVE = False
+                _SCROLL_STOP_EVENT.clear()
+            result = f"Continuous scroll failed: {type(exc).__name__}: {exc}"
+            print(f"[ComputerControl] {result}")
+        if completion_callback:
+            try:
+                completion_callback(result)
+            except Exception as exc:
+                print(f"[ComputerControl] Scroll completion notification failed: {exc}")
+        else:
+            print(f"[ComputerControl] {result}")
+
+    worker = threading.Thread(
+        target=run_scroll,
+        name="jarvis-continuous-scroll",
+        daemon=True,
+    )
+    try:
+        worker.start()
+    except Exception as exc:
+        with _SCROLL_STATE_LOCK:
+            _SCROLL_ACTIVE = False
+            _SCROLL_STOP_EVENT.clear()
+        return f"Continuous scroll failed: could not start the background worker: {exc}"
+    operation = "Scrolling toward the edge" if until_edge else "Continuous scrolling started"
+    return (
+        f"{operation} in {_window_description(identity)}. "
+        "Say stop or halt to interrupt; it will stop within 30 seconds."
+    )
+
+
+def _run_continuous_scroll(
+    identity,
+    direction: str,
+    amount: int,
+    max_seconds: float,
+    until_edge: bool,
+) -> str:
+    global _SCROLL_ACTIVE
+    from actions import window_context
+
+    scroll_count = 0
+    verified_count = 0
+    unchanged_count = 0
+    try:
+        if _SCROLL_STOP_EVENT.is_set():
+            return "Continuous scrolling stopped by user before the first scroll."
+        if not _position_pointer_in_window(identity):
+            return "Continuous scroll failed: target window could not be positioned."
+        previous = _capture_target_window(identity)
+        if previous is None:
+            return "Continuous scroll failed: target window could not be captured."
+        deadline = time.monotonic() + min(max(float(max_seconds), 0.1), 30.0)
+        while time.monotonic() < deadline:
+            if _SCROLL_STOP_EVENT.wait(0.2):
+                break
+            if not window_context.foreground_matches(identity):
+                return (
+                    "Continuous scroll stopped because the target window closed "
+                    "or lost foreground focus."
+                )
+            _scroll(direction=direction, amount=amount)
+            scroll_count += 1
+            if _SCROLL_STOP_EVENT.wait(0.15):
+                break
+            if not window_context.foreground_matches(identity):
+                return (
+                    "Continuous scroll stopped because the target window closed "
+                    "or lost foreground focus."
+                )
+            current = _capture_target_window(identity)
+            if current is None:
+                return "Continuous scroll stopped because the target window could not be verified."
+            if _screen_images_changed(previous, current):
+                unchanged_count = 0
+                verified_count += 1
+                previous = current
+            else:
+                unchanged_count += 1
+                if unchanged_count >= 3:
+                    if until_edge and verified_count:
+                        edge = "bottom" if direction == "down" else "top"
+                        return (
+                            f"Scrolled toward the {edge} of {_window_description(identity)} "
+                            "until no further visible movement was detected."
+                        )
+                    return (
+                        "Scroll verification failed: continuous scroll stopped after "
+                        f"{scroll_count} scrolls because no visible movement could be verified."
+                    )
+
+        if _SCROLL_STOP_EVENT.is_set():
+            if verified_count:
+                return f"Continuous scrolling stopped by user after {verified_count} visually verified scrolls."
+            return "Scroll verification failed: stopped before any visible movement was verified."
+        if until_edge:
+            return (
+                "Scroll verification failed: the time limit was reached before the target "
+                "window stopped moving."
+            )
+        if not verified_count:
+            return "Scroll verification failed: no visible movement was verified before the safety limit."
+        return (
+            f"Continuous scrolling stopped at the {min(float(max_seconds), 30.0):g}-second "
+            f"safety limit after {verified_count} visually verified scrolls."
+        )
+    finally:
+        with _SCROLL_STATE_LOCK:
+            _SCROLL_ACTIVE = False
+            _SCROLL_STOP_EVENT.clear()
+
+
+def request_scroll_stop_from_user_text(text: str) -> bool:
+    """Interrupt active scrolling when a finalized user utterance is a stop command."""
+    global _SCROLL_ACTIVE
+    if not isinstance(text, str):
+        return False
+    normalized = re.sub(r"[^a-z0-9 ]+", " ", text.casefold())
+    normalized = re.sub(r"\s+", " ", normalized).strip()
+    is_stop_command = bool(re.fullmatch(
+        r"(?:please )?(?:stop|halt|cease|cancel)(?: the)?(?: scroll| scrolling)?(?: now)?",
+        normalized,
+    )) or normalized in {"enough", "that is enough", "that s enough"}
+    if not is_stop_command:
+        return False
+    with _SCROLL_STATE_LOCK:
+        if not _SCROLL_ACTIVE:
+            return False
+        _SCROLL_STOP_EVENT.set()
+        return True
+
+
+_SHELL_WINDOW_PATTERN = re.compile(
+    r"\b(command prompt|cmd(?:\.exe)?|powershell|windows terminal|terminal|"
+    r"bash|zsh|shell|wsl|run)\b",
+    re.IGNORECASE,
+)
+_SHELL_INPUT_ACTIONS = {
+    "type", "smart_type", "paste", "press", "hotkey", "clear_field",
+    "type_text", "write_on_screen", "write", "press_key", "enter",
+}
+
+
+def _require_shell_input_confirmation(
+    action: str, parameters: dict, confirmed: bool = False
+) -> str | None:
+    if action not in _SHELL_INPUT_ACTIONS:
+        return None
+    try:
+        title = _active_window_title()
+    except Exception:
+        title = ""
+    is_shell = bool(_SHELL_WINDOW_PATTERN.search(title))
+    title_unavailable = not title or "unavailable" in title.casefold()
+    if not is_shell and not title_unavailable:
+        return None
+
+    from actions.confirmation import require_confirmation
+    return require_confirmation(
+        "computer_shell_input",
+        {
+            "window": title,
+            "action": action,
+            "parameters": {
+                key: value for key, value in parameters.items() if key != "confirmed"
+            },
+        },
+        confirmed,
+    )
+
+
+def _computer_control_dispatch(
     parameters: dict,
     response=None,
     player=None,
     session_memory=None,
+    completion_callback=None,
 ) -> str:
     """
     Dispatch table for all computer control actions.
@@ -3024,6 +3952,10 @@ def computer_control(
       hotkey        — key combination
       press         — single key
       scroll        — scroll the wheel
+      scroll_continuously — start bounded scrolling in a background worker
+      scroll_to_edge — scroll toward the top or bottom with movement checks
+      stop_scroll   — request immediate continuous-scroll interruption
+      navigate      — identify and activate a visible page or tab control
       copy          — read clipboard
       paste         — write + paste clipboard
       screenshot    — capture screen (safe path only)
@@ -3033,11 +3965,13 @@ def computer_control(
       maximize_window — maximize the active or named window
       active_window — report the foreground window
       observe       — describe the desktop screenshot and active window
+      verify_text   — verify exact text is visible in the active application
       screen_find   — AI element finder (returns x,y)
       screen_click  — AI element finder + click
       draw_robot    — maximize Paint, locate its canvas, and draw a robot
       draw_spacecraft — focus Paint, locate its canvas, draw a spacecraft, and verify ink
       draw_object   — plan and draw a natural-language subject, then verify visible canvas changes
+      clear_canvas  — clear and verify the identified Paint canvas without a drawing session
       random_data   — generate fake form data
       user_data     — pull real data from memory
     """
@@ -3052,6 +3986,21 @@ def computer_control(
 
     print(f"[ComputerControl] ▶ {action}  {params}")
 
+    if action == "copy":
+        from actions.confirmation import require_confirmation
+        confirmation = require_confirmation(
+            "computer_clipboard_read",
+            {"action": action},
+            params.get("confirmed", False),
+        )
+        if confirmation:
+            return confirmation
+    confirmation = _require_shell_input_confirmation(
+        action, params, params.get("confirmed", False)
+    )
+    if confirmation:
+        return confirmation
+
     try:
 
         if action == "type":
@@ -3064,13 +4013,33 @@ def computer_control(
             )
 
         if action in ("click", "left_click"):
-            return _click(params.get("x"), params.get("y"), "left", 1)
+            if params.get("x") is not None and params.get("y") is not None:
+                return _screen_click(
+                    x=int(params["x"]),
+                    y=int(params["y"]),
+                    title=str(params.get("title", "")),
+                )
+            return _click(button="left", clicks=1)
 
         if action == "double_click":
-            return _click(params.get("x"), params.get("y"), "left", 2)
+            if params.get("x") is not None and params.get("y") is not None:
+                return _screen_click(
+                    x=int(params["x"]),
+                    y=int(params["y"]),
+                    title=str(params.get("title", "")),
+                    clicks=2,
+                )
+            return _click(button="left", clicks=2)
 
         if action == "right_click":
-            return _click(params.get("x"), params.get("y"), "right", 1)
+            if params.get("x") is not None and params.get("y") is not None:
+                return _screen_click(
+                    x=int(params["x"]),
+                    y=int(params["y"]),
+                    title=str(params.get("title", "")),
+                    button="right",
+                )
+            return _click(button="right", clicks=1)
 
         if action == "move":
             return _move(int(params.get("x", 0)), int(params.get("y", 0)))
@@ -3109,6 +4078,12 @@ def computer_control(
             finally:
                 _PAINT_DRAWING_LOCK.release()
 
+        if action == "clear_canvas":
+            return _clear_paint_canvas(
+                player=player,
+                title_hint=str(params.get("title", "")),
+            )
+
         if action == "hotkey":
             raw  = params.get("keys", "")
             keys = [k.strip() for k in raw.split("+")] if isinstance(raw, str) else raw
@@ -3118,9 +4093,47 @@ def computer_control(
             return _press(params.get("key", "enter"))
 
         if action == "scroll":
+            if sys.platform == "win32":
+                return _verified_scroll(
+                    direction=params.get("direction", "down"),
+                    amount=int(params.get("amount", 3)),
+                    title=str(params.get("title", "")),
+                )
             return _scroll(
                 direction=params.get("direction", "down"),
                 amount=int(params.get("amount", 3)),
+            )
+
+        if action == "scroll_continuously":
+            return _continuous_scroll(
+                direction=params.get("direction", "down"),
+                amount=int(params.get("amount", 1)),
+                title=str(params.get("title", "")),
+                max_seconds=float(params.get("max_seconds", 30.0)),
+                completion_callback=completion_callback,
+            )
+
+        if action == "scroll_to_edge":
+            return _continuous_scroll(
+                direction=params.get("direction", "down"),
+                amount=3,
+                title=str(params.get("title", "")),
+                max_seconds=30.0,
+                until_edge=True,
+                completion_callback=completion_callback,
+            )
+
+        if action == "stop_scroll":
+            with _SCROLL_STATE_LOCK:
+                if not _SCROLL_ACTIVE:
+                    return "No continuous scroll is running."
+                _SCROLL_STOP_EVENT.set()
+            return "Stopping continuous scroll."
+
+        if action == "navigate":
+            return _navigate(
+                direction=str(params.get("direction", "")),
+                title=str(params.get("title", "")),
             )
 
         if action == "copy":
@@ -3133,17 +4146,22 @@ def computer_control(
             return _screenshot(params.get("path"))
 
         if action == "screen_find":
-            coords = _screen_find(params.get("description", ""))
+            identity, error = _resolve_screen_window(str(params.get("title", "")))
+            if error:
+                return f"Screen interaction failed: {error}"
+            coords = _screen_find(params.get("description", ""), identity)
             return f"{coords[0]},{coords[1]}" if coords else "NOT_FOUND"
 
         if action == "screen_click":
-            desc   = params.get("description", "")
-            coords = _screen_find(desc)
-            if coords:
-                time.sleep(0.2)
-                _click(x=coords[0], y=coords[1])
-                return f"Clicked '{desc}' at {coords}"
-            return f"Element not found on screen: '{desc}'"
+            return _screen_click(
+                str(params.get("description", "")),
+                x=params.get("x"),
+                y=params.get("y"),
+                title=str(params.get("title", "")),
+                button=str(params.get("button", "left")),
+                clicks=int(params.get("clicks", 1)),
+                confirmed=params.get("confirmed", False),
+            )
 
         if action == "wait":
             secs = float(params.get("seconds", 1.0))
@@ -3166,6 +4184,12 @@ def computer_control(
         if action == "observe":
             return _observe_screen(
                 params.get("description", "Describe the current desktop and active application.")
+            )
+
+        if action == "verify_text":
+            return _verify_visible_text(
+                params.get("text", ""),
+                title=params.get("title", ""),
             )
 
         if action == "random_data":
@@ -3191,3 +4215,338 @@ def computer_control(
                 player.write_log(f"Drawing: Dispatch failed: {type(e).__name__}: {e}")
             traceback.print_exc()
         return f"computer_control '{action}' failed: {e}"
+
+
+_CONTEXT_ACTIONS = {"undo", "revert", "repeat", "continue"}
+_CONTEXT_FAILURE_PREFIXES = (
+    "window context error:",
+    "confirmation required",
+    "computer_control ",
+    "screen interaction failed:",
+    "screen interaction ambiguous:",
+    "click verification failed:",
+    "scroll verification failed:",
+    "continuous scroll failed:",
+    "continuous scroll stopped because",
+    "focus_window (",
+    "unknown action:",
+    "window not found:",
+    "element not found",
+    "not_found",
+    "could not",
+    "failed",
+    "no ",
+    "text verification failed:",
+)
+_REPEAT_CONFIRMATION_ACTIONS = {
+    "click", "double_click", "right_click", "hotkey", "press", "drag",
+    "draw_path", "clear_field", "smart_type",
+}
+
+
+def _computer_action_succeeded(result: str) -> bool:
+    return bool(
+        isinstance(result, str)
+        and result.strip()
+        and not result.strip().casefold().startswith(_CONTEXT_FAILURE_PREFIXES)
+    )
+
+
+def _window_description(identity) -> str:
+    return (
+        f"{identity.title or 'untitled window'} "
+        f"(HWND {identity.hwnd}, PID {identity.pid})"
+    )
+
+
+def _verify_undo_text_removed(text: str) -> bool | None:
+    expected = re.sub(r"\s+", " ", text.strip()).casefold()
+    if not expected:
+        return None
+    observation = _observe_screen(
+        f"Check whether the exact text {text!r} is still visible in the active application. "
+        "State clearly whether it remains visible or is no longer visible."
+    )
+    normalized = re.sub(r"\s+", " ", observation).casefold()
+    if re.search(r"\b(not visible|no longer visible|not present|cannot see|can't see|absent)\b", normalized):
+        return True
+    if expected in normalized:
+        return False
+    return None
+
+
+def _run_window_context_action(
+    action: str,
+    parameters: dict,
+    player=None,
+    session_memory=None,
+) -> str:
+    from actions import window_context
+
+    record, selection_error = window_context.select_latest_action(
+        title_hint=parameters.get("title", ""),
+        include_attempted=(action in {"repeat", "continue"}),
+    )
+    if selection_error:
+        return f"Window context error: {selection_error}"
+    if not record or not record.window or not record.window.is_stable:
+        return (
+            "Window context error: the recorded action has no reliable HWND and PID. "
+            "Please identify the exact target window."
+        )
+    paint_drawing_undo = (
+        record.action == "draw_object"
+        and "paint" in record.window.title.casefold()
+    )
+    paint_canvas_clear_undo = (
+        record.action == "clear_canvas"
+        and "paint" in record.window.title.casefold()
+    )
+
+    if action in {"undo", "revert"}:
+        if record.attempted:
+            return "Window context error: this action has already had an undo attempt."
+        if (
+            not window_context.action_is_undoable(record.action)
+            and not paint_drawing_undo
+            and not paint_canvas_clear_undo
+        ):
+            return (
+                f"Window context error: the latest action ({record.action}) cannot be safely "
+                "undone with Ctrl+Z. Please specify what to undo."
+            )
+
+    if action == "repeat" and not window_context.action_is_repeatable(record.action):
+        return (
+            f"Window context error: the latest action ({record.action}) cannot be safely "
+            "repeated automatically. Please specify the action to repeat."
+        )
+
+    restored, restore_message = window_context.restore_window(record.window)
+    if not restored:
+        return f"Window context error: {restore_message}"
+    if not window_context.foreground_matches(record.window):
+        return (
+            "Window context error: the original target is no longer foreground. "
+            "No keyboard or mouse action was sent."
+        )
+
+    if action == "continue":
+        return f"{restore_message}; ready to continue."
+
+    if action in {"undo", "revert"} and paint_drawing_undo:
+        result = _computer_control_dispatch(
+            parameters={
+                "action": "draw_object",
+                "description": "Undo the previous drawing in Paint.",
+            },
+            player=player,
+            session_memory=session_memory,
+        )
+        if isinstance(result, str) and result.casefold().startswith(
+            "drew and verified the requested undo in paint"
+        ):
+            window_context.mark_action_attempted(record.sequence)
+            return f"Undid the previous Paint drawing in {_window_description(record.window)}."
+        return f"Window context error: Paint undo was not verified: {result}"
+
+    if action in {"undo", "revert"} and paint_canvas_clear_undo:
+        windows = _paint_windows()
+        window = next(
+            (
+                item for item in windows
+                if int(getattr(item, "_hWnd", 0) or 0) == record.window.hwnd
+            ),
+            None,
+        )
+        if window is None:
+            return "Window context error: the cleared Paint window could not be located."
+        canvas = _find_paint_canvas(window)
+        if not canvas:
+            return "Window context error: the cleared Paint canvas could not be identified."
+        try:
+            before = _capture_paint_canvas(canvas)
+        except Exception as exc:
+            return f"Window context error: could not inspect the Paint canvas before undo: {exc}"
+        if not _canvas_is_blank_after_clear(before):
+            return (
+                "Window context error: the Paint canvas no longer appears clear. "
+                "No undo shortcut was sent."
+            )
+        _require_pyautogui()
+        if not window_context.foreground_matches(record.window):
+            return (
+                "Window context error: Paint lost foreground focus. "
+                "No undo shortcut was sent."
+            )
+        pyautogui.hotkey("ctrl", "z")
+        window_context.mark_action_attempted(record.sequence)
+        time.sleep(0.3)
+        try:
+            after = _capture_paint_canvas(canvas)
+        except Exception as exc:
+            return f"Window context error: Paint undo was sent but verification failed: {exc}"
+        if (
+            after.shape != before.shape
+            or _canvas_changed_pixel_count(before, after, threshold=5) == 0
+        ):
+            return (
+                "Window context error: Ctrl+Z was sent to Paint, but restoring the "
+                "cleared canvas could not be verified."
+            )
+        previous_session = record.parameters.get("_previous_drawing_session")
+        if isinstance(previous_session, dict):
+            _store_drawing_session(previous_session)
+        return f"Undid the Paint canvas clear in {_window_description(record.window)}."
+
+    if action == "repeat":
+        if record.action in _REPEAT_CONFIRMATION_ACTIONS:
+            from actions.confirmation import require_confirmation
+            confirmation = require_confirmation(
+                "computer_action_repeat",
+                {
+                    "action": record.action,
+                    "window": _window_description(record.window),
+                    "parameters": record.parameters,
+                },
+                parameters.get("confirmed", False),
+            )
+            if confirmation:
+                return confirmation
+
+        restored, restore_message = window_context.restore_window(record.window)
+        if not restored or not window_context.foreground_matches(record.window):
+            return (
+                "Window context error: the original target could not be restored and verified "
+                "immediately before repeating the action. "
+                f"{restore_message}"
+            )
+
+        if record.action.startswith("computer_settings:"):
+            from actions.computer_settings import computer_settings
+            replay_parameters = dict(record.parameters)
+            replay_parameters["action"] = record.action.split(":", 1)[1]
+            replay_result = computer_settings(
+                parameters=replay_parameters,
+                player=player,
+                session_memory=session_memory,
+            )
+        else:
+            replay_result = computer_control(
+                parameters=record.parameters,
+                player=player,
+                session_memory=session_memory,
+            )
+        if not _computer_action_succeeded(replay_result):
+            return replay_result
+        return f"Repeated the previous action in {_window_description(record.window)}."
+
+    _require_pyautogui()
+    if not window_context.foreground_matches(record.window):
+        return (
+            "Window context error: the original target lost foreground focus. "
+            "Ctrl+Z was not sent."
+        )
+
+    undo_key = "command" if record.window.platform == "Darwin" else "ctrl"
+    pyautogui.hotkey(undo_key, "z")
+    window_context.mark_action_attempted(record.sequence)
+    time.sleep(0.25)
+
+    try:
+        text = record.parameters.get("text") or record.parameters.get("value") or ""
+        verified = _verify_undo_text_removed(str(text)) if text else None
+    except Exception as exc:
+        print(f"[WindowContext] Undo was sent but visual verification failed: {exc}")
+        verified = None
+
+    if verified is True:
+        return f"Undid the previous typing action in {_window_description(record.window)}."
+    if verified is False:
+        return (
+            f"Window context error: Ctrl+Z was sent to {_window_description(record.window)}, "
+            "but the typed text is still visible."
+        )
+    return (
+        f"Window context error: Ctrl+Z was sent to {_window_description(record.window)}, "
+        "but visual confirmation of the undo was inconclusive."
+    )
+
+
+def computer_control(
+    parameters: dict,
+    response=None,
+    player=None,
+    session_memory=None,
+    completion_callback=None,
+) -> str:
+    params = dict(parameters or {})
+    action = str(params.get("action", "")).casefold().strip()
+    if action == "draw_object" and is_clear_canvas_request(
+        str(params.get("description", ""))
+    ):
+        params["action"] = "clear_canvas"
+        params.pop("description", None)
+        action = "clear_canvas"
+    if action in {"revert", "undo"}:
+        return _run_window_context_action(
+            "undo", params, player=player, session_memory=session_memory
+        )
+    if action in {"repeat", "continue"}:
+        return _run_window_context_action(
+            action, params, player=player, session_memory=session_memory
+        )
+
+    if action == "hotkey":
+        keys = params.get("keys", "")
+        normalized_keys = (
+            "+".join(part.strip().casefold() for part in keys.split("+"))
+            if isinstance(keys, str)
+            else ""
+        )
+        if normalized_keys in {"ctrl+z", "control+z", "command+z", "cmd+z"}:
+            return _run_window_context_action(
+                "undo", params, player=player, session_memory=session_memory
+            )
+
+    from actions import window_context
+    before = window_context.capture_foreground_window()
+    previous_drawing_session = (
+        _get_drawing_session()
+        if action == "clear_canvas"
+        else None
+    )
+    result = _computer_control_dispatch(
+        parameters=params,
+        response=response,
+        player=player,
+        session_memory=session_memory,
+        completion_callback=completion_callback,
+    )
+    if _computer_action_succeeded(result):
+        after = window_context.capture_foreground_window()
+        target = (
+            after
+            if action in {
+                "focus_window", "maximize_window", "draw_object", "clear_canvas",
+                "draw_robot", "draw_spacecraft",
+            }
+            or (
+                bool(params.get("title"))
+                and action in {
+                    "click", "double_click", "right_click", "screen_click",
+                    "screen_find", "scroll", "scroll_continuously",
+                    "scroll_to_edge", "navigate",
+                }
+            )
+            else before or after
+        )
+        history_parameters = dict(params)
+        if action == "clear_canvas":
+            history_parameters["_previous_drawing_session"] = previous_drawing_session
+        window_context.record_action(
+            action or "unspecified",
+            history_parameters,
+            target,
+        )
+    return result

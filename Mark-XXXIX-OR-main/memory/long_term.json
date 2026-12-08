@@ -31,6 +31,10 @@
     "current_semester": {
       "value": "4th (not started)",
       "updated": "2026-12-06"
+    },
+    "close_app_procedure": {
+      "value": "Always open then close application, do not just close or use agent_task",
+      "updated": "2026-12-08"
     }
   },
   "education": {

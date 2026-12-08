@@ -61,6 +61,22 @@ class ComputerControlTests(unittest.TestCase):
         self.assertIsNotNone(canvas)
         self.assertEqual(canvas, (50, 40, 180, 140))
 
+    def test_paint_canvas_uses_uia_bounds_when_image_covers_white_regions(self):
+        window = SimpleNamespace(_hWnd=123, left=20, top=30, width=900, height=700)
+        expected = (120, 180, 760, 500)
+        with (
+            patch.object(computer_control, "_paint_window", return_value=window),
+            patch.object(
+                computer_control,
+                "_find_paint_canvas_uia",
+                return_value=expected,
+            ) as find_uia,
+        ):
+            canvas = computer_control._find_paint_canvas()
+
+        self.assertEqual(canvas, expected)
+        find_uia.assert_called_once_with(window)
+
     def test_paint_robot_draws_only_after_finding_a_blank_canvas(self):
         window = SimpleNamespace(activate=lambda: None, maximize=lambda: None)
         with (
@@ -628,6 +644,227 @@ class ComputerControlTests(unittest.TestCase):
         hotkey.assert_called_once_with("ctrl", "a")
         self.assertEqual(press.call_args_list[0].args, ("delete",))
         self.assertIsNone(computer_control._get_drawing_session())
+
+    def test_clear_canvas_clears_imported_image_without_drawing_session(self):
+        import numpy as np
+
+        before = np.full((120, 160, 3), 255, dtype=np.uint8)
+        before[15:105, 25:135] = [30, 80, 180]
+        after = np.full((120, 160, 3), 255, dtype=np.uint8)
+        window = SimpleNamespace(
+            _hWnd=123,
+            title="generated_art - Paint",
+            left=20,
+            top=30,
+            width=160,
+            height=120,
+        )
+        computer_control._store_drawing_session(None)
+
+        with (
+            patch.object(computer_control, "_get_os", return_value="windows"),
+            patch.object(computer_control, "_require_pyautogui"),
+            patch.object(
+                computer_control,
+                "_select_paint_window_for_clear",
+                return_value=(window, None),
+            ),
+            patch.object(computer_control, "_activate_paint_window", return_value=None),
+            patch.object(computer_control, "_paint_window_is_foreground", return_value=True),
+            patch.object(
+                computer_control,
+                "_prepare_paint_canvas",
+                return_value=((20, 30, 160, 120), None),
+            ) as prepare,
+            patch.object(
+                computer_control,
+                "_capture_paint_canvas",
+                side_effect=[before, after],
+            ),
+            patch.object(computer_control.pyautogui, "click") as click,
+            patch.object(computer_control.pyautogui, "hotkey") as hotkey,
+            patch.object(computer_control.pyautogui, "press") as press,
+            patch.object(computer_control.time, "sleep"),
+        ):
+            result = computer_control._computer_control_dispatch(
+                {"action": "clear_canvas"}
+            )
+
+        self.assertIn("Cleared and verified", result)
+        self.assertIn("160x120 viewport preserved", result)
+        prepare.assert_called_once_with(window=window)
+        click.assert_called_once_with(100, 90)
+        hotkey.assert_called_once_with("ctrl", "a")
+        self.assertEqual(press.call_args_list[0].args, ("delete",))
+        self.assertEqual(press.call_args_list[1].args, ("esc",))
+        self.assertIsNone(computer_control._get_drawing_session())
+
+    def test_clear_canvas_clears_existing_drawing_and_resets_session(self):
+        import numpy as np
+
+        before = np.full((120, 160, 3), 255, dtype=np.uint8)
+        before[30:70, 40:90] = 0
+        after = np.full((120, 160, 3), 255, dtype=np.uint8)
+        computer_control._store_drawing_session({
+            "application": "Paint",
+            "subject": "car",
+            "canvas_dimensions": {"width": 160, "height": 120},
+            "operations": [],
+            "modifications": [],
+        })
+        window = SimpleNamespace(
+            _hWnd=123,
+            title="Untitled - Paint",
+            left=20,
+            top=30,
+            width=160,
+            height=120,
+        )
+
+        with (
+            patch.object(computer_control, "_get_os", return_value="windows"),
+            patch.object(computer_control, "_require_pyautogui"),
+            patch.object(
+                computer_control,
+                "_select_paint_window_for_clear",
+                return_value=(window, None),
+            ),
+            patch.object(computer_control, "_activate_paint_window", return_value=None),
+            patch.object(computer_control, "_paint_window_is_foreground", return_value=True),
+            patch.object(
+                computer_control,
+                "_prepare_paint_canvas",
+                return_value=((20, 30, 160, 120), None),
+            ),
+            patch.object(
+                computer_control,
+                "_capture_paint_canvas",
+                side_effect=[before, after],
+            ),
+            patch.object(computer_control.pyautogui, "click"),
+            patch.object(computer_control.pyautogui, "hotkey"),
+            patch.object(computer_control.pyautogui, "press"),
+            patch.object(computer_control.time, "sleep"),
+        ):
+            result = computer_control._clear_paint_canvas()
+
+        self.assertIn("Cleared and verified", result)
+        self.assertIsNone(computer_control._get_drawing_session())
+
+    def test_clear_canvas_refuses_input_when_paint_focus_fails(self):
+        window = SimpleNamespace(
+            _hWnd=123,
+            title="Untitled - Paint",
+            left=20,
+            top=30,
+            width=160,
+            height=120,
+        )
+
+        with (
+            patch.object(computer_control, "_get_os", return_value="windows"),
+            patch.object(computer_control, "_require_pyautogui"),
+            patch.object(
+                computer_control,
+                "_select_paint_window_for_clear",
+                return_value=(window, None),
+            ),
+            patch.object(
+                computer_control,
+                "_activate_paint_window",
+                return_value="Paint foreground activation failed.",
+            ),
+            patch.object(computer_control.pyautogui, "click") as click,
+            patch.object(computer_control.pyautogui, "hotkey") as hotkey,
+            patch.object(computer_control.pyautogui, "press") as press,
+        ):
+            result = computer_control._clear_paint_canvas()
+
+        self.assertIn("No canvas input was sent", result)
+        click.assert_not_called()
+        hotkey.assert_not_called()
+        press.assert_not_called()
+
+    def test_clear_canvas_reports_when_paint_is_not_open(self):
+        with (
+            patch.object(computer_control, "_get_os", return_value="windows"),
+            patch.object(computer_control, "_require_pyautogui"),
+            patch.object(
+                computer_control,
+                "_select_paint_window_for_clear",
+                return_value=(None, "Paint is not open."),
+            ),
+            patch.object(computer_control.pyautogui, "hotkey") as hotkey,
+            patch.object(computer_control.pyautogui, "press") as press,
+        ):
+            result = computer_control._clear_paint_canvas()
+
+        self.assertIn("Paint is not open", result)
+        hotkey.assert_not_called()
+        press.assert_not_called()
+
+    def test_clear_canvas_does_not_claim_success_when_content_remains(self):
+        import numpy as np
+
+        before = np.full((120, 160, 3), 255, dtype=np.uint8)
+        before[20:100, 20:140] = [150, 25, 30]
+        window = SimpleNamespace(
+            _hWnd=123,
+            title="Untitled - Paint",
+            left=20,
+            top=30,
+            width=160,
+            height=120,
+        )
+        session = {
+            "application": "Paint",
+            "subject": "house",
+            "canvas_dimensions": {"width": 160, "height": 120},
+            "operations": [],
+            "modifications": [],
+        }
+        computer_control._store_drawing_session(session)
+
+        with (
+            patch.object(computer_control, "_get_os", return_value="windows"),
+            patch.object(computer_control, "_require_pyautogui"),
+            patch.object(
+                computer_control,
+                "_select_paint_window_for_clear",
+                return_value=(window, None),
+            ),
+            patch.object(computer_control, "_activate_paint_window", return_value=None),
+            patch.object(computer_control, "_paint_window_is_foreground", return_value=True),
+            patch.object(
+                computer_control,
+                "_prepare_paint_canvas",
+                return_value=((20, 30, 160, 120), None),
+            ),
+            patch.object(
+                computer_control,
+                "_capture_paint_canvas",
+                side_effect=[before, before.copy()],
+            ),
+            patch.object(computer_control.pyautogui, "click"),
+            patch.object(computer_control.pyautogui, "hotkey"),
+            patch.object(computer_control.pyautogui, "press"),
+            patch.object(computer_control.time, "sleep"),
+        ):
+            result = computer_control._clear_paint_canvas()
+
+        self.assertIn("could not be verified", result)
+        self.assertEqual(computer_control._get_drawing_session(), session)
+
+    def test_draw_object_clear_request_uses_dedicated_operation(self):
+        with patch.object(
+            computer_control,
+            "_clear_paint_canvas",
+            return_value="Cleared and verified the Paint canvas.",
+        ) as clear:
+            result = computer_control._draw_paint_object("Clear the canvas.")
+
+        self.assertIn("Cleared and verified", result)
+        clear.assert_called_once_with(player=None)
 
     def test_local_fallback_plans_cover_house_car_and_robot(self):
         requests = (

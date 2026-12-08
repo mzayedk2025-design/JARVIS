@@ -1,15 +1,18 @@
 import json
-import re
 import sys
 import threading
-import subprocess
-import tempfile
-import os
 from pathlib import Path
 from typing import Callable
 
-from agent.planner       import create_plan, replan
-from agent.error_handler import analyze_error, generate_fix, ErrorDecision
+from agent.planner       import (
+    build_desktop_command_plan,
+    create_plan,
+    replan,
+    PlanValidationError,
+    validate_plan,
+    extract_explicit_screen_coordinates,
+)
+from agent.error_handler import analyze_error, ErrorDecision
 
 
 def get_base_dir() -> Path:
@@ -25,87 +28,6 @@ API_CONFIG_PATH = BASE_DIR / "config" / "api_keys.json"
 def _get_api_key() -> str:
     with open(API_CONFIG_PATH, "r", encoding="utf-8") as f:
         return json.load(f)["gemini_api_key"]
-
-def _run_generated_code(description: str, speak: Callable | None = None) -> str:
-    import google.generativeai as genai
-
-    if speak:
-        speak("Writing custom code for this task, sir.")
-
-    home      = Path.home()
-    desktop   = home / "Desktop"
-    downloads = home / "Downloads"
-    documents = home / "Documents"
-
-    if not desktop.exists():
-        try:
-            import winreg
-            key     = winreg.OpenKey(winreg.HKEY_CURRENT_USER,
-                r"Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders")
-            desktop = Path(winreg.QueryValueEx(key, "Desktop")[0])
-        except Exception:
-            pass
-
-    genai.configure(api_key=_get_api_key())
-    model = genai.GenerativeModel(
-        model_name="gemini-2.5-flash",
-        system_instruction=(
-            "You are an expert Python developer. "
-            "Write clean, complete, working Python code. "
-            "Use standard library + common packages. "
-            "Install missing packages with subprocess + pip if needed. "
-            "Return ONLY the Python code. No explanation, no markdown, no backticks.\n\n"
-            f"SYSTEM PATHS:\n"
-            f"  Desktop   = r'{desktop}'\n"
-            f"  Downloads = r'{downloads}'\n"
-            f"  Documents = r'{documents}'\n"
-            f"  Home      = r'{home}'\n"
-        )
-    )
-
-    try:
-        response = model.generate_content(
-            f"Write Python code to accomplish this task:\n\n{description}"
-        )
-        code = response.text.strip()
-        code = re.sub(r"```(?:python)?", "", code).strip().rstrip("`").strip()
-
-        with tempfile.NamedTemporaryFile(
-            mode="w", suffix=".py", delete=False, encoding="utf-8"
-        ) as f:
-            f.write(code)
-            tmp_path = f.name
-
-        print(f"[Executor] 🐍 Running generated code: {tmp_path}")
-
-        result = subprocess.run(
-            [sys.executable, tmp_path],
-            capture_output=True, text=True,
-            timeout=120, cwd=str(Path.home())
-        )
-
-        try:
-            os.unlink(tmp_path)
-        except Exception:
-            pass
-
-        output = result.stdout.strip()
-        error  = result.stderr.strip()
-
-        if result.returncode == 0 and output:
-            return output
-        elif result.returncode == 0:
-            return "Task completed successfully."
-        elif error:
-            raise RuntimeError(f"Code error: {error[:400]}")
-        return "Completed."
-
-    except subprocess.TimeoutExpired:
-        raise RuntimeError("Generated code timed out after 120 seconds.")
-    except RuntimeError:
-        raise
-    except Exception as e:
-        raise RuntimeError(f"Generated code failed: {e}")
 
 def _inject_context(params: dict, tool: str, step_results: dict, goal: str = "") -> dict:
     params = dict(params)
@@ -174,37 +96,49 @@ def _translate_to_goal_language(content: str, goal: str) -> str:
         print(f"[Executor] ⚠️ Translation failed: {e}")
         return content
 
+def _require_action_result(tool: str, result: object) -> str:
+    if not isinstance(result, str) or not result.strip():
+        raise RuntimeError(f"{tool} returned no result; success could not be verified.")
+    return result
+
+
 def _call_tool(tool: str, parameters: dict, speak: Callable | None) -> str:
 
     if tool == "open_app":
         from actions.open_app import open_app
-        return open_app(parameters=parameters, player=None) or "Done."
+        return _require_action_result(tool, open_app(parameters=parameters, player=None))
 
     elif tool == "web_search":
         from actions.web_search import web_search
-        return web_search(parameters=parameters, player=None) or "Done."
+        return _require_action_result(tool, web_search(parameters=parameters, player=None))
     elif tool == "game_updater":
         from actions.game_updater import game_updater
-        return game_updater(parameters=parameters, player=None, speak=speak) or "Done."
+        return _require_action_result(
+            tool, game_updater(parameters=parameters, player=None, speak=speak)
+        )
     elif tool == "browser_control":
         from actions.browser_control import browser_control
-        return browser_control(parameters=parameters, player=None) or "Done."
+        return _require_action_result(tool, browser_control(parameters=parameters, player=None))
 
     elif tool == "file_controller":
         from actions.file_controller import file_controller
-        return file_controller(parameters=parameters, player=None) or "Done."
+        return _require_action_result(tool, file_controller(parameters=parameters, player=None))
 
     elif tool == "cmd_control":
         from actions.cmd_control import cmd_control
-        return cmd_control(parameters=parameters, player=None) or "Done."
+        return _require_action_result(tool, cmd_control(parameters=parameters, player=None))
 
     elif tool == "code_helper":
         from actions.code_helper import code_helper
-        return code_helper(parameters=parameters, player=None, speak=speak) or "Done."
+        return _require_action_result(
+            tool, code_helper(parameters=parameters, player=None, speak=speak)
+        )
 
     elif tool == "dev_agent":
         from actions.dev_agent import dev_agent
-        return dev_agent(parameters=parameters, player=None, speak=speak) or "Done."
+        return _require_action_result(
+            tool, dev_agent(parameters=parameters, player=None, speak=speak)
+        )
 
     elif tool == "screen_process":
         from actions.screen_processor import screen_process
@@ -213,45 +147,47 @@ def _call_tool(tool: str, parameters: dict, speak: Callable | None) -> str:
 
     elif tool == "send_message":
         from actions.send_message import send_message
-        return send_message(parameters=parameters, player=None) or "Done."
+        return _require_action_result(tool, send_message(parameters=parameters, player=None))
 
     elif tool == "reminder":
         from actions.reminder import reminder
-        return reminder(parameters=parameters, player=None) or "Done."
+        return _require_action_result(tool, reminder(parameters=parameters, player=None))
 
     elif tool == "youtube_video":
         from actions.youtube_video import youtube_video
-        return youtube_video(parameters=parameters, player=None) or "Done."
+        return _require_action_result(tool, youtube_video(parameters=parameters, player=None))
 
     elif tool == "weather_report":
         from actions.weather_report import weather_action
-        return weather_action(parameters=parameters, player=None) or "Done."
+        return _require_action_result(tool, weather_action(parameters=parameters, player=None))
 
     elif tool == "computer_settings":
         from actions.computer_settings import computer_settings
-        return computer_settings(parameters=parameters, player=None) or "Done."
+        return _require_action_result(
+            tool, computer_settings(parameters=parameters, player=None)
+        )
 
     elif tool == "desktop_control":
         from actions.desktop import desktop_control
-        return desktop_control(parameters=parameters, player=None) or "Done."
+        return _require_action_result(tool, desktop_control(parameters=parameters, player=None))
 
     elif tool == "computer_control":
         from actions.computer_control import computer_control
-        return computer_control(parameters=parameters, player=None) or "Done."
+        return _require_action_result(tool, computer_control(parameters=parameters, player=None))
 
     elif tool == "generated_code":
-        description = parameters.get("description", "")
-        if not description:
-            raise ValueError("generated_code requires a 'description' parameter.")
-        return _run_generated_code(description, speak=speak)
+        raise ValueError(
+            "The generated_code tool is disabled; generated Python cannot run on the host."
+        )
 
     elif tool == "flight_finder":
         from actions.flight_finder import flight_finder
-        return flight_finder(parameters=parameters, player=None, speak=speak) or "Done."
+        return _require_action_result(
+            tool, flight_finder(parameters=parameters, player=None, speak=speak)
+        )
 
     else:
-        print(f"[Executor] ⚠️ Unknown tool '{tool}' — falling back to generated_code")
-        return _run_generated_code(f"Accomplish this task: {parameters}", speak=speak)
+        raise ValueError(f"Unknown tool {tool!r}; no fallback action was executed.")
 
 
 class ConfirmationRequired(RuntimeError):
@@ -259,9 +195,46 @@ class ConfirmationRequired(RuntimeError):
 
 
 def _validate_tool_result(tool: str, parameters: dict, result: str) -> str:
+    if not isinstance(result, str) or not result.strip():
+        raise RuntimeError(f"{tool} returned no result; success could not be verified.")
+
     lowered = result.strip().casefold()
     if lowered.startswith("confirmation required"):
         raise ConfirmationRequired(result)
+
+    if tool == "web_search" and (
+        lowered.startswith("no results found")
+        or "no search results were returned" in lowered
+    ):
+        raise RuntimeError("The search returned no results; the requested work is not verified.")
+
+    if tool == "open_app" and not lowered.startswith("opened "):
+        raise RuntimeError(f"Application launch was not verified: {result}")
+
+    if tool == "computer_control":
+        required_prefixes = {
+            "wait": "waited ",
+            "focus_window": "focused window:",
+            "type": "typed:",
+            "verify_text": "verified text visible:",
+        }
+        required_prefix = required_prefixes.get(parameters.get("action"))
+        if required_prefix and not lowered.startswith(required_prefix):
+            raise RuntimeError(
+                f"Desktop action {parameters.get('action')!r} was not verified: {result}"
+            )
+        context_success_prefixes = {
+            "undo": (
+                "undid the previous typing action",
+                "undid the previous paint drawing",
+            ),
+            "repeat": ("repeated the previous action",),
+            "continue": ("restored original window:", "returned to exact window"),
+        }
+        context_prefixes = context_success_prefixes.get(parameters.get("action"))
+        if context_prefixes and not lowered.startswith(context_prefixes):
+            raise RuntimeError(f"Desktop context action was not verified: {result}")
+
     if tool == "computer_control" and parameters.get("action") == "draw_object":
         if lowered.startswith("drew and verified "):
             return result
@@ -270,17 +243,26 @@ def _validate_tool_result(tool: str, parameters: dict, result: str) -> str:
     failure_starts = {
         "open_app": ("i could not", "failed to open", "could not open"),
         "computer_control": (
-            "computer_control ", "element not found", "not_found",
+            "computer_control ", "window context error:", "element not found", "not_found",
             "window not found", "could not ", "paint launched, but",
             "paint's visible canvas", "paint robot drawing failed",
             "paint spacecraft drawing failed", "paint spacecraft drawing is currently",
             "paint launch was reported", "draw point",
+            "screen interaction failed:", "screen interaction ambiguous:",
+            "click verification failed:", "scroll verification failed:",
+            "continuous scroll failed:", "continuous scroll stopped because",
+            "no continuous scroll is running.",
         ),
         "file_controller": (
             "could not ", "not found:", "folder not found", "path not found",
             "source not found", "permission denied", "error ",
         ),
-        "desktop_control": ("desktop control error:", "could not "),
+        "desktop_control": (
+            "desktop control error:", "could not ", "screen interaction failed:",
+            "screen interaction ambiguous:", "click verification failed:",
+            "scroll verification failed:", "continuous scroll failed:",
+            "continuous scroll stopped because", "no continuous scroll is running.",
+        ),
         "send_message": ("could not ", "whatsapp error:", "telegram error:", "instagram error:"),
     }
     if lowered.startswith(failure_starts.get(tool, ())):
@@ -311,7 +293,14 @@ class AgentExecutor:
         replan_attempts = 0
         completed_steps = []
         step_results    = {} 
-        plan            = create_plan(goal)
+        desktop_plan = build_desktop_command_plan(goal)
+        try:
+            plan = validate_plan(desktop_plan or create_plan(goal))
+        except PlanValidationError as exc:
+            msg = f"Task plan rejected: {exc}"
+            if speak:
+                speak(msg)
+            return msg
 
         while True:
             steps = plan.get("steps", [])
@@ -331,11 +320,29 @@ class AgentExecutor:
                     return "Task cancelled."
 
                 step_num = step.get("step", "?")
-                tool     = step.get("tool", "generated_code")
+                tool     = step["tool"]
                 desc     = step.get("description", "")
                 params   = step.get("parameters", {})
 
                 params = _inject_context(params, tool, step_results, goal=goal)
+                action = params.get("action")
+                if tool == "computer_control" and action in {
+                    "click", "left_click", "double_click", "right_click",
+                    "screen_click",
+                }:
+                    coordinates = extract_explicit_screen_coordinates(goal)
+                    if coordinates:
+                        params["x"], params["y"] = coordinates
+                    else:
+                        params.pop("x", None)
+                        params.pop("y", None)
+                        if action != "screen_click":
+                            params["action"] = "screen_click"
+                        params["description"] = params.get("description") or desc or goal
+                        if action == "right_click":
+                            params["button"] = "right"
+                        elif action == "double_click":
+                            params["clicks"] = 2
 
                 print(f"\n[Executor] ▶️ Step {step_num}: [{tool}] {desc}")
 
@@ -381,9 +388,11 @@ class AgentExecutor:
                             continue
 
                         elif decision == ErrorDecision.SKIP:
-                            print(f"[Executor] ⏭️ Skipping step {step_num}")
-                            completed_steps.append(step)
-                            step_ok = True
+                            failed_step = step
+                            failed_error = (
+                                f"Step {step_num} was skipped; the requested outcome is unverified."
+                            )
+                            success = False
                             break
 
                         elif decision == ErrorDecision.ABORT:
@@ -392,23 +401,6 @@ class AgentExecutor:
                             return msg
 
                         else: 
-                            fix_suggestion = recovery.get("fix_suggestion", "")
-                            if fix_suggestion and tool != "generated_code":
-                                try:
-                                    fixed_step = generate_fix(step, error_msg, fix_suggestion)
-                                    if speak: speak("Trying an alternative approach, sir.")
-                                    res = _call_tool(
-                                        fixed_step["tool"],
-                                        fixed_step["parameters"],
-                                        speak
-                                    )
-                                    step_results[step_num] = res
-                                    completed_steps.append(step)
-                                    step_ok = True
-                                    break
-                                except Exception as fix_err:
-                                    print(f"[Executor] ⚠️ Fix failed: {fix_err}")
-
                             failed_step  = step
                             failed_error = error_msg
                             success      = False
@@ -438,6 +430,15 @@ class AgentExecutor:
                     return result
                 return self._summarize(goal, completed_steps, speak)
 
+            if desktop_plan:
+                msg = (
+                    "Desktop task failed; the requested actions were not all verified. "
+                    f"Last error: {failed_error}"
+                )
+                if speak:
+                    speak(msg)
+                return msg
+
             if replan_attempts >= self.MAX_REPLAN_ATTEMPTS:
                 msg = f"Task failed after {replan_attempts} replan attempts, sir."
                 if speak: speak(msg)
@@ -446,7 +447,15 @@ class AgentExecutor:
             if speak: speak("Adjusting my approach, sir.")
 
             replan_attempts += 1
-            plan = replan(goal, completed_steps, failed_step, failed_error)
+            try:
+                plan = validate_plan(
+                    replan(goal, completed_steps, failed_step, failed_error)
+                )
+            except PlanValidationError as exc:
+                msg = f"Revised task plan rejected: {exc}"
+                if speak:
+                    speak(msg)
+                return msg
 
     def _summarize(self, goal: str, completed_steps: list, speak: Callable | None) -> str:
         fallback = f"All done, sir. Completed {len(completed_steps)} steps for: {goal[:60]}."

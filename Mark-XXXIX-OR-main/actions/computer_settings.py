@@ -424,8 +424,8 @@ def cut():
     else:               pyautogui.hotkey("ctrl", "x")
 
 def undo():
-    if _OS == "Darwin": pyautogui.hotkey("command", "z")
-    else:               pyautogui.hotkey("ctrl", "z")
+    from actions.computer_control import computer_control
+    return computer_control({"action": "undo"})
 
 def redo():
     if _OS == "Darwin": pyautogui.hotkey("command", "shift", "z")
@@ -665,7 +665,9 @@ ACTION_MAP: dict[str, callable] = {
     "shutdown":            shutdown_computer,
 }
 
-_DANGEROUS_ACTIONS = {"restart", "shutdown"}
+_DANGEROUS_ACTIONS = {
+    "restart", "shutdown", "close_app", "close_window", "close_tab", "cut", "save",
+}
 
 
 def _parse_direct_control(description: str) -> dict | None:
@@ -867,7 +869,7 @@ Rules:
         print(f"[Settings] Intent detection failed: {e}")
         return {"action": description.lower().replace(" ", "_"), "value": None}
     
-def computer_settings(
+def _computer_settings_dispatch(
     parameters: dict = None,
     response=None,
     player=None,
@@ -935,6 +937,15 @@ def computer_settings(
         )
         if confirmation:
             return confirmation
+
+    from actions.computer_control import _require_shell_input_confirmation
+    confirmation = _require_shell_input_confirmation(
+        action,
+        {**params, "action": action, "value": value},
+        params.get("confirmed", False),
+    )
+    if confirmation:
+        return confirmation
 
     if action.startswith(("brightness_", "volume_", "microphone_")) and _OS == "Windows":
         try:
@@ -1005,9 +1016,54 @@ def computer_settings(
     if not func:
         return f"Unknown action: '{raw_action}'."
 
+    if action == "undo":
+        return undo()
+
     try:
         func()
         return f"Done: {action}."
     except Exception as e:
         print(f"[Settings] Action failed ({action}): {e}")
         return f"Action failed ({action}): {e}"
+
+
+def computer_settings(
+    parameters: dict = None,
+    response=None,
+    player=None,
+    session_memory=None,
+) -> str:
+    from actions import window_context
+
+    params = parameters or {}
+    before = window_context.capture_foreground_window()
+    result = _computer_settings_dispatch(
+        parameters=parameters,
+        response=response,
+        player=player,
+        session_memory=session_memory,
+    )
+    action = str(params.get("action", "")).casefold().strip().replace(" ", "_").replace("-", "_")
+    if (
+        isinstance(result, str)
+        and result.strip()
+        and not result.casefold().startswith(
+            (
+                "confirmation required",
+                "action failed",
+                "could not ",
+                "unknown action:",
+                "window context error:",
+            )
+        )
+    ):
+        after = window_context.capture_foreground_window()
+        target = after if action in {
+            "switch_window", "task_manager", "open_settings", "file_explorer", "open_run",
+        } else before or after
+        window_context.record_action(
+            f"computer_settings:{action or 'unspecified'}",
+            params,
+            target,
+        )
+    return result

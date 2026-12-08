@@ -60,6 +60,45 @@ class LiveLanguageTests(unittest.TestCase):
 
 
 class LiveTranscriptionLogTests(unittest.IsolatedAsyncioTestCase):
+    async def test_clear_canvas_routes_around_drawing_session_gate(self):
+        ui = SimpleNamespace(
+            muted=False,
+            set_state=lambda state: None,
+            write_log=lambda text: None,
+        )
+        jarvis = JarvisLive(ui)
+        jarvis._record_latest_user_request("Clear the canvas.")
+        draw_call = SimpleNamespace(
+            name="computer_control",
+            args={"action": "draw_object", "description": "Clear the canvas."},
+            id="clear-canvas",
+        )
+        task_call = SimpleNamespace(
+            name="agent_task",
+            args={"goal": "Clear the canvas."},
+            id="clear-canvas-task",
+        )
+
+        with (
+            patch("main.has_active_drawing_session", return_value=False),
+            patch(
+                "main.computer_control",
+                return_value="Cleared and verified the Paint canvas.",
+            ) as clear,
+        ):
+            direct_result = await jarvis._execute_tool(draw_call)
+            task_result = await jarvis._execute_tool(task_call)
+
+        self.assertIn("Cleared and verified", direct_result.response["result"])
+        self.assertIn("Cleared and verified", task_result.response["result"])
+        self.assertEqual(clear.call_count, 2)
+        for call_args in clear.call_args_list:
+            parameters = call_args.kwargs.get(
+                "parameters",
+                call_args.args[0] if call_args.args else None,
+            )
+            self.assertEqual(parameters, {"action": "clear_canvas"})
+
     async def test_typed_generate_request_is_finalized_and_handed_off_unchanged(self):
         request = "Generate a detailed futuristic armoured character and open it in Paint."
         ui = SimpleNamespace(
