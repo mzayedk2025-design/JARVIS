@@ -7,6 +7,44 @@ from actions.wake_word import classify_voice_lifecycle_command, wait_for_wake_wo
 from main import JarvisLive, _PLAYBACK_TURN_END
 
 
+def _turn_complete_response(input_transcription=None, tool_call=None, data=None):
+    return SimpleNamespace(
+        server_content=SimpleNamespace(
+            interrupted=False,
+            output_transcription=None,
+            input_transcription=input_transcription,
+            turn_complete=True,
+        ),
+        data=data,
+        tool_call=tool_call,
+    )
+
+
+class _FakeLifecycleSession:
+    def __init__(self, responses):
+        self.responses = responses
+        self.ack_requested = asyncio.Event()
+        self.acknowledgement = None
+        self.tool_responses = None
+
+    def receive(self):
+        async def stream():
+            for response in self.responses:
+                yield response
+            await self.ack_requested.wait()
+            yield _turn_complete_response(data=b"ack audio")
+            await asyncio.Future()
+
+        return stream()
+
+    async def send_client_content(self, **kwargs):
+        self.acknowledgement = kwargs
+        self.ack_requested.set()
+
+    async def send_tool_response(self, function_responses):
+        self.tool_responses = function_responses
+
+
 class VoiceLifecycleCommandTests(unittest.TestCase):
     def test_explicit_sleep_and_exit_phrases_are_classified(self):
         self.assertEqual(classify_voice_lifecycle_command("Go to sleep."), "sleep")
@@ -18,7 +56,61 @@ class VoiceLifecycleCommandTests(unittest.TestCase):
             classify_voice_lifecycle_command("Go to sleep now."),
             "sleep",
         )
+        self.assertEqual(
+            classify_voice_lifecycle_command("Can you go to sleep?"),
+            "sleep",
+        )
+        self.assertEqual(
+            classify_voice_lifecycle_command("JARVIS, can you go to sleep?"),
+            "sleep",
+        )
+        self.assertEqual(
+            classify_voice_lifecycle_command("Could you go to sleep?"),
+            "sleep",
+        )
+        self.assertEqual(
+            classify_voice_lifecycle_command("Please take a rest."),
+            "sleep",
+        )
+        self.assertEqual(
+            classify_voice_lifecycle_command("Please go to sleep."),
+            "sleep",
+        )
+        self.assertEqual(
+            classify_voice_lifecycle_command("Please sleep."),
+            "sleep",
+        )
+        self.assertEqual(classify_voice_lifecycle_command("Sleep."), "sleep")
+        self.assertEqual(
+            classify_voice_lifecycle_command("JARVIS, sleep."),
+            "sleep",
+        )
+        self.assertEqual(
+            classify_voice_lifecycle_command("Enter sleep mode."),
+            "sleep",
+        )
+        self.assertEqual(
+            classify_voice_lifecycle_command("Take a rest."),
+            "sleep",
+        )
+        self.assertEqual(
+            classify_voice_lifecycle_command("I want you to go to sleep."),
+            "sleep",
+        )
+        self.assertEqual(
+            classify_voice_lifecycle_command("Jarvis, go to sleep."),
+            "sleep",
+        )
         self.assertEqual(classify_voice_lifecycle_command("Exit JARVIS."), "exit")
+        self.assertEqual(classify_voice_lifecycle_command("Exit."), "exit")
+        self.assertEqual(
+            classify_voice_lifecycle_command("You may exit."),
+            "exit",
+        )
+        self.assertEqual(
+            classify_voice_lifecycle_command("Terminate JARVIS."),
+            "exit",
+        )
         self.assertEqual(
             classify_voice_lifecycle_command("Jarvis, shut down."),
             "exit",
@@ -27,15 +119,35 @@ class VoiceLifecycleCommandTests(unittest.TestCase):
             classify_voice_lifecycle_command("Jarvis shut down."),
             "exit",
         )
+        self.assertEqual(
+            classify_voice_lifecycle_command("Close JARVIS."),
+            "exit",
+        )
+        self.assertEqual(
+            classify_voice_lifecycle_command("Quit JARVIS."),
+            "exit",
+        )
+        self.assertEqual(
+            classify_voice_lifecycle_command("Shut down JARVIS."),
+            "exit",
+        )
+        self.assertEqual(
+            classify_voice_lifecycle_command("Please quit JARVIS."),
+            "exit",
+        )
 
     def test_lifecycle_phrases_in_ordinary_text_do_not_match(self):
         for text in (
             "Tell me how to put a computer to sleep.",
-            "Sleep.",
             "Sleep mode.",
             "Write a script called exit jarvis.",
             "I want to sleep after this task.",
+            "Put Windows to sleep.",
+            "Put my computer to sleep.",
             "Please exit the browser.",
+            "Exit Chrome.",
+            "Put Windows to sleep.",
+            "Put my computer to sleep.",
         ):
             with self.subTest(text=text):
                 self.assertIsNone(classify_voice_lifecycle_command(text))
@@ -235,6 +347,15 @@ class LocalWakeWordTests(unittest.IsolatedAsyncioTestCase):
 
 
 class LifecycleIntegrationTests(unittest.IsolatedAsyncioTestCase):
+    async def _finish_playback_turns(self, jarvis, turn_count):
+        for turn in range(turn_count):
+            if turn:
+                _, audio = await jarvis.audio_in_queue.get()
+                self.assertEqual(audio, b"ack audio")
+            _, marker = await jarvis.audio_in_queue.get()
+            self.assertIs(marker, _PLAYBACK_TURN_END)
+            jarvis._lifecycle_playback_done.set()
+
     async def test_finalized_voice_lifecycle_command_is_captured(self):
         ui = SimpleNamespace(
             muted=False,
@@ -249,6 +370,71 @@ class LifecycleIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(jarvis._pending_lifecycle_action, "sleep")
         self.assertFalse(jarvis._lifecycle_event.is_set())
 
+    async def test_short_sleep_voice_command_requests_sleep_transition(self):
+        ui = SimpleNamespace(
+            muted=False,
+            set_state=lambda state: None,
+            write_log=lambda message: None,
+        )
+        jarvis = JarvisLive(ui)
+        jarvis.session = _FakeLifecycleSession([
+            _turn_complete_response(SimpleNamespace(
+                text="Can you go to sleep?",
+                language_code="en-US",
+                confidence=0.98,
+                finished=True,
+            ), data=b"ordinary refusal audio")
+        ])
+        jarvis.audio_in_queue = asyncio.Queue()
+        jarvis._lifecycle_event = asyncio.Event()
+        jarvis._lifecycle_playback_done = asyncio.Event()
+
+        playback = asyncio.create_task(self._finish_playback_turns(jarvis, 2))
+        with patch("main._update_memory_async"):
+            await jarvis._receive_audio()
+        await playback
+
+        self.assertEqual(jarvis.audio_in_queue.qsize(), 0)
+        self.assertIn(
+            "Going to sleep now, Sir.",
+            jarvis.session.acknowledgement["turns"]["parts"][0]["text"],
+        )
+        self.assertEqual(jarvis._pending_lifecycle_action, None)
+        self.assertEqual(jarvis._lifecycle_action, "sleep")
+        self.assertTrue(jarvis._lifecycle_event.is_set())
+
+    async def test_exit_voice_command_requests_exit_transition(self):
+        ui = SimpleNamespace(
+            muted=False,
+            set_state=lambda state: None,
+            write_log=lambda message: None,
+        )
+        jarvis = JarvisLive(ui)
+        jarvis.session = _FakeLifecycleSession([
+            _turn_complete_response(SimpleNamespace(
+                text="You may exit.",
+                language_code="en-US",
+                confidence=0.98,
+                finished=True,
+            ), data=b"ordinary exit response")
+        ])
+        jarvis.audio_in_queue = asyncio.Queue()
+        jarvis._lifecycle_event = asyncio.Event()
+        jarvis._lifecycle_playback_done = asyncio.Event()
+
+        playback = asyncio.create_task(self._finish_playback_turns(jarvis, 2))
+        with patch("main._update_memory_async"):
+            await jarvis._receive_audio()
+        await playback
+
+        self.assertIn(
+            "Goodbye, Sir. JARVIS is shutting down now.",
+            jarvis.session.acknowledgement["turns"]["parts"][0]["text"],
+        )
+        self.assertEqual(jarvis._pending_lifecycle_action, None)
+        self.assertEqual(jarvis._lifecycle_action, "exit")
+        self.assertTrue(jarvis._lifecycle_event.is_set())
+
     async def test_run_waits_for_local_wake_and_supports_repeated_transitions(self):
         order = []
         ui = SimpleNamespace(
@@ -257,6 +443,7 @@ class LifecycleIntegrationTests(unittest.IsolatedAsyncioTestCase):
             write_log=lambda message: order.append(("log", message)),
         )
         jarvis = JarvisLive(ui)
+        greetings_enabled = []
 
         async def local_wake(_should_listen):
             order.append(("wake", None))
@@ -264,7 +451,13 @@ class LifecycleIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
         async def run_awake(_client):
             order.append(("awake", None))
-            next_action = "sleep" if order.count(("awake", None)) == 1 else "exit"
+            greetings_enabled.append(jarvis._startup_greeting_sent)
+            jarvis._startup_greeting_sent = True
+            next_action = (
+                "sleep"
+                if order.count(("awake", None)) <= 2
+                else "exit"
+            )
             jarvis._request_lifecycle_transition(next_action)
 
         with (
@@ -277,12 +470,13 @@ class LifecycleIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(
             [entry[0] for entry in order if entry[0] in {"wake", "awake"}],
-            ["wake", "awake", "wake", "awake"],
+            ["wake", "awake", "wake", "awake", "wake", "awake"],
         )
         self.assertEqual(
             [entry[1] for entry in order if entry[0] == "state"],
-            ["SLEEPING", "SLEEPING", "OFFLINE"],
+            ["SLEEPING", "SLEEPING", "SLEEPING", "OFFLINE"],
         )
+        self.assertEqual(greetings_enabled, [False, False, False])
 
     async def test_listener_failure_is_logged_and_retried(self):
         logs = []
@@ -317,159 +511,132 @@ class LifecycleIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any("Retrying local wake-word detection" in log for log in logs))
 
     async def test_exit_transition_waits_for_farewell_playback_marker(self):
-        class FakeSession:
-            def receive(self):
-                async def responses():
-                    yield SimpleNamespace(
-                        server_content=SimpleNamespace(
-                            interrupted=False,
-                            output_transcription=None,
-                            input_transcription=None,
-                            turn_complete=True,
-                        ),
-                        data=None,
-                        tool_call=None,
-                    )
-                    await asyncio.Future()
-
-                return responses()
-
         ui = SimpleNamespace(
             muted=False,
             set_state=lambda state: None,
             write_log=lambda message: None,
         )
         jarvis = JarvisLive(ui)
-        jarvis.session = FakeSession()
+        jarvis.session = _FakeLifecycleSession([_turn_complete_response()])
         jarvis.audio_in_queue = asyncio.Queue()
         jarvis._lifecycle_event = asyncio.Event()
         jarvis._lifecycle_playback_done = asyncio.Event()
         jarvis._pending_lifecycle_action = "exit"
 
-        async def finish_playback():
-            generation, marker = await jarvis.audio_in_queue.get()
-            self.assertIs(marker, _PLAYBACK_TURN_END)
-            jarvis._lifecycle_playback_done.set()
-
-        playback = asyncio.create_task(finish_playback())
+        playback = asyncio.create_task(self._finish_playback_turns(jarvis, 2))
         await jarvis._receive_audio()
         await playback
 
+        self.assertIn(
+            "Goodbye, Sir. JARVIS is shutting down now.",
+            jarvis.session.acknowledgement["turns"]["parts"][0]["text"],
+        )
         self.assertEqual(jarvis._lifecycle_action, "exit")
         self.assertTrue(jarvis._lifecycle_event.is_set())
         self.assertTrue(jarvis._lifecycle_playback_done.is_set())
 
     async def test_exit_is_not_requested_if_farewell_playback_is_unconfirmed(self):
-        class FakeSession:
-            def receive(self):
-                async def responses():
-                    yield SimpleNamespace(
-                        server_content=SimpleNamespace(
-                            interrupted=False,
-                            output_transcription=None,
-                            input_transcription=None,
-                            turn_complete=True,
-                        ),
-                        data=None,
-                        tool_call=None,
-                    )
-                    await asyncio.Future()
-
-                return responses()
-
         ui = SimpleNamespace(
             muted=False,
             set_state=lambda state: None,
             write_log=lambda message: None,
         )
         jarvis = JarvisLive(ui)
-        jarvis.session = FakeSession()
+        jarvis.session = _FakeLifecycleSession([_turn_complete_response()])
         jarvis.audio_in_queue = asyncio.Queue()
         jarvis._lifecycle_event = asyncio.Event()
         jarvis._lifecycle_playback_done = asyncio.Event()
         jarvis._pending_lifecycle_action = "exit"
+        playback_started = asyncio.Event()
 
-        def playback_timeout(coroutine, timeout):
+        async def play_only_first_marker():
+            _, marker = await jarvis.audio_in_queue.get()
+            self.assertIs(marker, _PLAYBACK_TURN_END)
+            jarvis._lifecycle_playback_done.set()
+            playback_started.set()
+
+        playback = asyncio.create_task(play_only_first_marker())
+        actual_wait_for = asyncio.wait_for
+        timeout_seen = asyncio.Event()
+        wait_calls = 0
+
+        async def playback_timeout(coroutine, timeout):
+            nonlocal wait_calls
+            wait_calls += 1
+            if wait_calls == 1:
+                return await actual_wait_for(coroutine, timeout)
             coroutine.close()
+            timeout_seen.set()
             raise asyncio.TimeoutError
 
         with patch("main.asyncio.wait_for", side_effect=playback_timeout):
             task = asyncio.create_task(jarvis._receive_audio())
-            await asyncio.sleep(0)
-            await asyncio.sleep(0)
+            await timeout_seen.wait()
             task.cancel()
             with self.assertRaises(asyncio.CancelledError):
                 await task
+        await playback
 
         self.assertFalse(jarvis._lifecycle_event.is_set())
         self.assertIsNone(jarvis._lifecycle_action)
         self.assertIsNone(jarvis._pending_lifecycle_action)
 
     async def test_sleep_command_does_not_dispatch_other_tools(self):
-        class FakeSession:
-            def __init__(self):
-                self.tool_responses = None
-
-            def receive(self):
-                async def responses():
-                    yield SimpleNamespace(
-                        server_content=SimpleNamespace(
-                            interrupted=False,
-                            output_transcription=None,
-                            input_transcription=None,
-                            turn_complete=False,
-                        ),
-                        data=None,
-                        tool_call=SimpleNamespace(
-                            function_calls=[
-                                SimpleNamespace(
-                                    id="blocked-tool",
-                                    name="open_app",
-                                    args={"app_name": "Paint"},
-                                )
-                            ]
-                        ),
-                    )
-                    yield SimpleNamespace(
-                        server_content=SimpleNamespace(
-                            interrupted=False,
-                            output_transcription=None,
-                            input_transcription=None,
-                            turn_complete=True,
-                        ),
-                        data=None,
-                        tool_call=None,
-                    )
-                    await asyncio.Future()
-
-                return responses()
-
-            async def send_tool_response(self, function_responses):
-                self.tool_responses = function_responses
-
+        blocked_call = SimpleNamespace(
+            function_calls=[
+                SimpleNamespace(
+                    id="blocked-tool",
+                    name="open_app",
+                    args={"app_name": "Paint"},
+                ),
+                SimpleNamespace(
+                    id="blocked-power",
+                    name="computer_settings",
+                    args={"action": "sleep"},
+                ),
+                SimpleNamespace(
+                    id="blocked-shutdown",
+                    name="shutdown_jarvis",
+                    args={},
+                ),
+            ]
+        )
         ui = SimpleNamespace(
             muted=False,
             set_state=lambda state: None,
             write_log=lambda message: None,
         )
         jarvis = JarvisLive(ui)
-        jarvis.session = FakeSession()
+        jarvis.session = _FakeLifecycleSession([
+            SimpleNamespace(
+                server_content=SimpleNamespace(
+                    interrupted=False,
+                    output_transcription=None,
+                    input_transcription=None,
+                    turn_complete=False,
+                ),
+                data=None,
+                tool_call=blocked_call,
+            ),
+            _turn_complete_response(),
+        ])
         jarvis.audio_in_queue = asyncio.Queue()
         jarvis._lifecycle_event = asyncio.Event()
         jarvis._lifecycle_playback_done = asyncio.Event()
         jarvis._pending_lifecycle_action = "sleep"
 
-        async def finish_playback():
-            _, marker = await jarvis.audio_in_queue.get()
-            self.assertIs(marker, _PLAYBACK_TURN_END)
-            jarvis._lifecycle_playback_done.set()
-
-        playback = asyncio.create_task(finish_playback())
-        with patch("main.open_app") as open_app:
+        playback = asyncio.create_task(self._finish_playback_turns(jarvis, 2))
+        with (
+            patch("main.open_app") as open_app,
+            patch("main.computer_settings") as computer_settings,
+            patch.object(jarvis, "speak") as speak,
+        ):
             await jarvis._receive_audio()
         await playback
 
         open_app.assert_not_called()
+        computer_settings.assert_not_called()
+        speak.assert_not_called()
         self.assertIn(
             "No other action was executed",
             jarvis.session.tool_responses[0].response["result"],
@@ -484,6 +651,7 @@ class LifecycleIntegrationTests(unittest.IsolatedAsyncioTestCase):
         )
         jarvis = JarvisLive(ui)
         jarvis._lifecycle_event = asyncio.Event()
+        jarvis._record_latest_user_request("Exit JARVIS.", source="typed")
         call = SimpleNamespace(
             name="shutdown_jarvis",
             args={},
@@ -497,6 +665,59 @@ class LifecycleIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(jarvis._pending_lifecycle_action, "exit")
         self.assertFalse(jarvis._lifecycle_event.is_set())
         self.assertIn("Graceful shutdown", response.response["result"])
+
+    async def test_shutdown_tool_call_without_explicit_exit_does_not_exit(self):
+        ui = SimpleNamespace(
+            muted=False,
+            set_state=lambda state: None,
+            write_log=lambda message: None,
+        )
+        jarvis = JarvisLive(ui)
+        jarvis._lifecycle_event = asyncio.Event()
+        jarvis._record_latest_user_request(
+            "Can you go to sleep?",
+            source="voice",
+        )
+        jarvis._set_pending_lifecycle_action("sleep")
+        call = SimpleNamespace(
+            name="shutdown_jarvis",
+            args={},
+            id="misrouted-shutdown",
+        )
+
+        with patch.object(jarvis, "speak") as speak:
+            response = await jarvis._execute_tool(call)
+
+        speak.assert_not_called()
+        self.assertEqual(jarvis._pending_lifecycle_action, "sleep")
+        self.assertFalse(jarvis._lifecycle_event.is_set())
+        self.assertIn("only exit", response.response["result"])
+
+    async def test_shutdown_tool_call_from_ordinary_conversation_is_rejected(self):
+        ui = SimpleNamespace(
+            muted=False,
+            set_state=lambda state: None,
+            write_log=lambda message: None,
+        )
+        jarvis = JarvisLive(ui)
+        jarvis._lifecycle_event = asyncio.Event()
+        jarvis._record_latest_user_request(
+            "Tell me about sleep mode.",
+            source="voice",
+        )
+        call = SimpleNamespace(
+            name="shutdown_jarvis",
+            args={},
+            id="ordinary-response-shutdown",
+        )
+
+        with patch.object(jarvis, "speak") as speak:
+            response = await jarvis._execute_tool(call)
+
+        speak.assert_not_called()
+        self.assertIsNone(jarvis._pending_lifecycle_action)
+        self.assertFalse(jarvis._lifecycle_event.is_set())
+        self.assertIn("only exit", response.response["result"])
 
 
 if __name__ == "__main__":

@@ -728,6 +728,7 @@ class JarvisLive:
         self._lifecycle_event = None
         self._lifecycle_action = None
         self._pending_lifecycle_action = None
+        self._lifecycle_ack_requested = False
         self._lifecycle_playback_done = None
         self._user_request_lock = threading.Lock()
         self._latest_user_request = None
@@ -794,17 +795,22 @@ class JarvisLive:
         with self._audio_command_state_lock:
             return self._unreliable_audio_input
 
+    def _set_pending_lifecycle_action(self, action: str) -> None:
+        if self._pending_lifecycle_action is None:
+            self._pending_lifecycle_action = action
+            self._lifecycle_ack_requested = False
+            self.ui.write_log(
+                f"SYS: Voice command accepted; preparing to {action}."
+            )
+
     def _accept_finalized_voice_command(
         self,
         text: str,
         language_code: str | None,
     ) -> None:
         lifecycle_action = classify_voice_lifecycle_command(text)
-        if lifecycle_action and self._pending_lifecycle_action is None:
-            self._pending_lifecycle_action = lifecycle_action
-            self.ui.write_log(
-                f"SYS: Voice command accepted; preparing to {lifecycle_action}."
-            )
+        if lifecycle_action:
+            self._set_pending_lifecycle_action(lifecycle_action)
         self._record_latest_user_request(text, source="voice")
         self._mark_audio_command_finalized()
         language = (language_code or "und").split("-", 1)[0].casefold()
@@ -1023,6 +1029,31 @@ DRAWING POLICY:
     async def _execute_tool(self, fc) -> types.FunctionResponse:
         name = fc.name
         args = dict(fc.args or {})
+
+        if name == "shutdown_jarvis":
+            latest_user_request = self._peek_latest_user_request()
+            explicit_exit = (
+                classify_voice_lifecycle_command(latest_user_request or "") == "exit"
+            )
+            pending_sleep = self._pending_lifecycle_action == "sleep"
+            if pending_sleep or (
+                self._pending_lifecycle_action != "exit" and not explicit_exit
+            ):
+                self.ui.write_log(
+                    "SYS: Ignored shutdown tool call without an explicit JARVIS exit command."
+                )
+                return types.FunctionResponse(
+                    id=fc.id,
+                    name=name,
+                    response={
+                        "result": (
+                            "JARVIS will only exit after an explicit request to "
+                            "exit, terminate, shut down, close, or quit JARVIS."
+                        )
+                    },
+                )
+            if self._pending_lifecycle_action is None:
+                self._set_pending_lifecycle_action("exit")
 
         if (
             self._audio_input_is_unreliable()
@@ -1383,6 +1414,7 @@ DRAWING POLICY:
             elif name == "shutdown_jarvis":
                 self.ui.write_log("SYS: Shutdown requested.")
                 self._pending_lifecycle_action = "exit"
+                self._lifecycle_ack_requested = True
                 if self._lifecycle_playback_done is not None:
                     self._lifecycle_playback_done.clear()
                 self.speak("Goodbye, sir.")
@@ -1571,6 +1603,19 @@ DRAWING POLICY:
                 async for response in self.session.receive():
 
                     sc = response.server_content
+                    if sc and sc.input_transcription:
+                        transcription = sc.input_transcription
+                        text = (transcription.text or "").strip()
+                        if text and transcription.finished is not False:
+                            candidate = _merge_transcription(in_text, text)
+                            if _is_english_transcription(candidate):
+                                lifecycle_action = classify_voice_lifecycle_command(
+                                    candidate
+                                )
+                                if lifecycle_action:
+                                    self._set_pending_lifecycle_action(
+                                        lifecycle_action
+                                    )
                     if sc and sc.input_transcription and self._lifecycle_playback_done:
                         self._lifecycle_playback_done.clear()
                     if sc and getattr(sc, "interrupted", False):
@@ -1581,7 +1626,10 @@ DRAWING POLICY:
                         )
                         self.set_speaking(False)
 
-                    if response.data:
+                    if response.data and (
+                        self._pending_lifecycle_action is None
+                        or self._lifecycle_ack_requested
+                    ):
                         if self._startup_greeting_in_progress:
                             self._startup_greeting_audio_received = True
                         self.set_speaking(True)
@@ -1591,7 +1639,14 @@ DRAWING POLICY:
 
                     if sc:
 
-                        if sc.output_transcription and sc.output_transcription.text:
+                        if (
+                            sc.output_transcription
+                            and sc.output_transcription.text
+                            and (
+                                self._pending_lifecycle_action is None
+                                or self._lifecycle_ack_requested
+                            )
+                        ):
                             self.set_speaking(True)
                             transcription = sc.output_transcription
                             txt = (transcription.text or "").strip()
@@ -1776,9 +1831,12 @@ DRAWING POLICY:
                             print(f"[JARVIS Audio] Tool call received: {fc.name}.")
                             if (
                                 self._pending_lifecycle_action
-                                and not (
-                                    self._pending_lifecycle_action == "exit"
-                                    and fc.name == "shutdown_jarvis"
+                                and (
+                                    self._lifecycle_ack_requested
+                                    or not (
+                                        self._pending_lifecycle_action == "exit"
+                                        and fc.name == "shutdown_jarvis"
+                                    )
                                 )
                             ):
                                 fr = types.FunctionResponse(
@@ -1799,13 +1857,45 @@ DRAWING POLICY:
                         )
                         self._clear_pending_audio_command()
 
-                    if (
-                        sc
-                        and sc.turn_complete
-                        and self._pending_lifecycle_action
-                        and not response.tool_call
-                    ):
+                    if sc and sc.turn_complete and self._pending_lifecycle_action:
                         action = self._pending_lifecycle_action
+                        if not self._lifecycle_ack_requested and not response.tool_call:
+                            if self._lifecycle_playback_done is not None:
+                                try:
+                                    await asyncio.wait_for(
+                                        self._lifecycle_playback_done.wait(),
+                                        timeout=20,
+                                    )
+                                except asyncio.TimeoutError:
+                                    self.ui.write_log(
+                                        "ERR: Previous response playback did not "
+                                        "finish before lifecycle acknowledgement."
+                                    )
+                            if self._lifecycle_playback_done is not None:
+                                self._lifecycle_playback_done.clear()
+                            acknowledgement = (
+                                "Going to sleep now, Sir."
+                                if action == "sleep"
+                                else "Goodbye, Sir. JARVIS is shutting down now."
+                            )
+                            self._lifecycle_ack_requested = True
+                            await self.session.send_client_content(
+                                turns={
+                                    "parts": [{
+                                        "text": (
+                                            "Speak this acknowledgement exactly as "
+                                            "spoken audio, without adding anything "
+                                            "and without calling tools: "
+                                            + acknowledgement
+                                        )
+                                    }]
+                                },
+                                turn_complete=True,
+                            )
+                            continue
+
+                        if response.tool_call:
+                            continue
                         if self._lifecycle_playback_done is not None:
                             try:
                                 await asyncio.wait_for(
@@ -2059,6 +2149,7 @@ DRAWING POLICY:
                 continue
 
             wake_retry_delay = 1.0
+            self._startup_greeting_sent = False
             self.ui.write_log("SYS: Wake word detected; activating JARVIS.")
             self._lifecycle_event = asyncio.Event()
             await self._run_awake(client)

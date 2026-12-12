@@ -8,28 +8,65 @@ from typing import Callable
 
 _WAKE_SCRIPT = Path(__file__).with_name("local_wake_word.ps1")
 _OUTPUT_CLOSED = object()
+_SLEEP_REQUEST_PATTERN = re.compile(
+    r"(?:please )?(?:(?:can|could|would|will) you |i want you to |i would like you to )?"
+    r"(?:please )?"
+    r"(?:sleep|go to sleep|enter sleep mode|take a rest)"
+    r"(?: now)?(?: please)?"
+)
+_EXIT_REQUEST_PATTERN = re.compile(
+    r"(?:(?:please|you may|you can|you should|go ahead and|"
+    r"(?:can|could|would|will) you) )?"
+    r"(?:exit(?: jarvis)?|(?:terminate|shut down|close|quit) jarvis)"
+    r"(?: now)?(?: please)?"
+)
 
 
 def classify_voice_lifecycle_command(text: str) -> str | None:
     normalized = re.sub(r"[^a-z0-9]+", " ", text.casefold()).strip()
     normalized = re.sub(r"\s+", " ", normalized)
+    variants = {normalized}
+    if normalized.startswith("jarvis "):
+        variants.add(normalized[len("jarvis "):])
+    if normalized.endswith(" jarvis"):
+        variants.add(normalized[:-len(" jarvis")])
 
     sleep_commands = {
+        "sleep",
+        "jarvis sleep",
         "go to sleep",
         "jarvis go to sleep",
+        "can you go to sleep",
+        "can you please go to sleep",
+        "please can you go to sleep",
         "go to sleep now",
         "jarvis go to sleep now",
+        "can you go to sleep now",
         "please go to sleep",
         "jarvis please go to sleep",
+        "can you please go to sleep now",
+        "enter sleep mode",
         "jarvis enter sleep mode",
+        "can you enter sleep mode",
+        "can you please enter sleep mode",
+        "please enter sleep mode",
+        "jarvis please enter sleep mode",
+        "take a rest",
+        "jarvis take a rest",
+        "please take a rest",
+        "can you take a rest",
+        "can you please take a rest",
         "put yourself to sleep",
         "jarvis put yourself to sleep",
         "put jarvis to sleep",
+        "put jarvis in sleep mode",
         "jarvis sleep mode",
     }
     exit_commands = {
         "exit jarvis",
         "jarvis exit",
+        "terminate jarvis",
+        "jarvis terminate",
         "quit jarvis",
         "jarvis quit",
         "close jarvis",
@@ -40,9 +77,13 @@ def classify_voice_lifecycle_command(text: str) -> str | None:
         "jarvis shut down",
     }
 
-    if normalized in sleep_commands:
+    if variants & sleep_commands or any(
+        _SLEEP_REQUEST_PATTERN.fullmatch(variant) for variant in variants
+    ):
         return "sleep"
-    if normalized in exit_commands:
+    if variants & exit_commands or any(
+        _EXIT_REQUEST_PATTERN.fullmatch(variant) for variant in variants
+    ):
         return "exit"
     return None
 
