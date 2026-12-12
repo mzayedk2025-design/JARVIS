@@ -1484,6 +1484,8 @@ class _RootShim:
         self._app = app
     def mainloop(self):
         self._app.exec()
+    def quit(self):
+        self._app.quit()
     def protocol(self, *_):
         pass
 

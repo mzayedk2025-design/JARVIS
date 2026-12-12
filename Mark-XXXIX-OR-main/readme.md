@@ -48,6 +48,12 @@ The long-term goal is to develop a capable personal desktop assistant that can u
 - Interactive command input.
 - Voice and microphone controls.
 
+### Voice Lifecycle
+- J.A.R.V.I.S. starts asleep and listens for "Jarvis" with local Windows speech recognition; sleeping audio is not sent to Gemini.
+- Say "Go to sleep" to end the Live session and return to local wake-word detection.
+- Say "Exit JARVIS" to play the farewell and shut down the assistant.
+- The microphone mute control also pauses local wake-word detection.
+
 ## Technologies Used
 
 - Python
